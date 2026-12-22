@@ -143,15 +143,15 @@ export class SelectionEditor extends CustomEditor {
 			return;
 		}
 
-		if (matchesKey(data, "super+a")) {
+		if (matchesKey(data, "ctrl+a")) {
 			this.selectAll();
 			return;
 		}
-		if (matchesKey(data, "super+shift+z")) {
+		if (matchesKey(data, "ctrl+shift+z")) {
 			if (!this.performRedo()) super.handleInput(data);
 			return;
 		}
-		if (matchesKey(data, "super+z")) {
+		if (matchesKey(data, "ctrl+z")) {
 			this.performUndo();
 			return;
 		}
@@ -187,11 +187,11 @@ export class SelectionEditor extends CustomEditor {
 			? selectionRange(this.selection.anchor, this.selection.focus)
 			: undefined;
 		if (range && range.start < range.end) {
-			if (matchesKey(data, "super+x")) {
+			if (matchesKey(data, "ctrl+x")) {
 				this.cutSelection(range);
 				return;
 			}
-			if (matchesKey(data, "super+c")) {
+			if (this.editorKeybindings.matches(data, "tui.input.copy")) {
 				void this.copyText(this.selectedText(range)).catch(this.onCopyError);
 				return;
 			}
