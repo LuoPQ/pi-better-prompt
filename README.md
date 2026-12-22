@@ -34,6 +34,13 @@ Pi normally reconstructs Up/Down history from the active session. This extension
 | `Ctrl+Shift+Z` | Redo an undone prompt edit |
 | Primary click | Move the caret within prompt text in fullscreen mode |
 
+In fullscreen mode, prompt mouse selection is also available:
+
+- Drag with the primary button to select prompt text; dragging above or below the prompt scrolls it and extends the selection.
+- Double-click a word to select it.
+- The mouse wheel scrolls a prompt that overflows by one visual line per notch and stops at the first and last line; prompts that fit leave the wheel to Pi.
+- When Pi's **Fullscreen copy on select** setting is enabled, released selections are copied to the clipboard.
+
 Typing, pasting, inserting a newline, yanking, Backspace/Delete, and Pi's word/line deletion commands replace or remove the active range as expected. Replacement and cut are each a single undo unit. A new edit after undo clears redo history. Bare Enter retains Pi's normal submit behavior and does not delete selected text. `Ctrl+X` without a selection retains Pi's assistant-message copy action. While this extension is active, `Ctrl+Z` is reserved for prompt undo and never triggers Pi's suspend action.
 
 Selection is grapheme-aware and supports Unicode, multiline prompts, and visual wrapping. Large collapsed-paste markers remain atomic; copying one copies its expanded contents.
@@ -42,7 +49,7 @@ Shift+Left/Right/Up/Down selection and Ctrl+C copy work in both Pi's regular and
 
 When the prompt is submitted while the fullscreen transcript is scrolled up, the extension automatically returns the transcript to the bottom before Pi handles the submission. It observes actual editor submissions, so Enter combinations that insert a newline do not change transcript position. Regular terminal mode retains the terminal's native scrolling behavior.
 
-Click-to-caret works only in Pi's fullscreen TUI. It supports Pi's active built-in or custom editor, including wrapped, scrolled, padded, multiline, and Unicode prompt text. Other clicks retain Pi's transcript selection, hyperlink, and scrollbar behavior. Because Pi does not expose component mouse events to extensions, this feature uses guarded fullscreen renderer internals adapted from [pi-starline](https://github.com/Andy8647/pi-starline); incompatible Pi versions safely leave it disabled.
+Keyboard selection works in both Pi's regular and fullscreen TUI modes. Mouse selection, double-click, wheel scrolling, drag auto-scroll and click-to-caret work only in Pi's fullscreen TUI. They hook the editor's own mouse handler when Pi provides it, and fall back to guarded fullscreen renderer internals adapted from [pi-starline](https://github.com/Andy8647/pi-starline) on older Pi versions; incompatible Pi versions safely leave those features disabled. The mouse selection behavior is adapted from [pi-editor-selection](https://github.com/Gybra/pi-editor-selection).
 
 ## Activity status
 

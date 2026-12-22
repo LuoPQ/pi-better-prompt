@@ -1,4 +1,4 @@
-import type { EditorComponent } from "@earendil-works/pi-tui";
+import type { EditorComponent, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 
 export interface TextPosition {
 	line: number;
@@ -45,7 +45,15 @@ interface SelectableEditor extends EditorComponent {
 	pastes: Map<number, string>;
 	pasteCounter: number;
 	undoStack: { readonly length: number };
-	tui: { requestRender(): void };
+	tui: {
+		requestRender(): void;
+		mode?: string;
+		hasActiveSelection?(): boolean;
+		clearTextSelection?(): void;
+		getCopyOnSelect?(): boolean;
+		copyTextToClipboard?(text: string): Promise<unknown>;
+		setFocus?(component: unknown): void;
+	};
 	moveCursor(deltaLine: number, deltaCol: number): void;
 	moveToLineStart(): void;
 	moveToLineEnd(): void;
@@ -59,6 +67,12 @@ interface SelectableEditor extends EditorComponent {
 	exitHistoryBrowsing(): void;
 	expandPasteMarkers(text: string): string;
 	insertTextAtCursor?(text: string): void;
+	focused?: boolean;
+	getCursor?(): TextPosition;
+	getLines?(): string[];
+	getPaddingX?(): number;
+	isShowingAutocomplete?(): boolean;
+	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
 }
 
 export type EditorConstructor = new (...args: any[]) => EditorComponent;
@@ -82,6 +96,8 @@ export interface PromptSelection {
 
 interface RenderRegistration {
 	anchor?: TextPosition;
+	focus?: TextPosition;
+	textRows: number;
 	deps: SelectionDependencies;
 }
 
@@ -89,10 +105,18 @@ interface RenderHook {
 	original: (this: EditorComponent, width: number) => string[];
 	wrapped: (this: EditorComponent, width: number) => string[];
 	registrations: WeakMap<object, RenderRegistration>;
+	ownDescriptor?: PropertyDescriptor;
 	count: number;
 }
 
 const renderHooks = new WeakMap<object, RenderHook>();
+const ARROW_LEFT = "\x1b[D";
+const ARROW_RIGHT = "\x1b[C";
+const ARROW_UP = "\x1b[A";
+const ARROW_DOWN = "\x1b[B";
+const AUTOSCROLL_INTERVAL_MS = 50;
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
 const PASTE_MARKER = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/g;
 const DELETION_ACTIONS = [
 	"tui.editor.deleteCharBackward",
@@ -124,12 +148,24 @@ export function extractRange(lines: readonly string[], range: TextRange): string
 	].join("\n");
 }
 
+export function cursorToOffset(text: string, { line, col }: TextPosition): number {
+	const lines = text.split("\n");
+	const lineIndex = Math.max(0, Math.min(Math.trunc(line) || 0, lines.length - 1));
+	const column = Math.max(0, Math.min(Math.trunc(col) || 0, lines[lineIndex]!.length));
+	return lines.slice(0, lineIndex).reduce((offset, value) => offset + value.length + 1, 0) + column;
+}
+
+export function offsetToCursor(text: string, offset: number): TextPosition {
+	const position = Math.max(0, Math.min(Math.trunc(offset) || 0, text.length));
+	const before = text.slice(0, position).split("\n");
+	return { line: before.length - 1, col: before.at(-1)!.length };
+}
+
 function position(editor: SelectableEditor): TextPosition {
 	return { line: editor.state.cursorLine, col: editor.state.cursorCol };
 }
 
-function isSelectableEditor(editor: EditorComponent, deps: SelectionDependencies): editor is SelectableEditor {
-	if (!(editor instanceof deps.baseEditor)) return false;
+function isSelectableEditor(editor: EditorComponent, _deps: SelectionDependencies): editor is SelectableEditor {
 	const value = editor as Partial<SelectableEditor>;
 	return Boolean(
 		value.state &&
@@ -171,11 +207,12 @@ function reverseVideo(text: string): string {
 function highlightSelection(
 	editor: SelectableEditor,
 	lines: string[],
-	anchor: TextPosition | undefined,
+	registration: RenderRegistration,
 	deps: SelectionDependencies,
 ): string[] {
+	const anchor = registration.anchor;
 	if (!anchor) return lines;
-	const range = normalizeRange(anchor, position(editor));
+	const range = normalizeRange(anchor, registration.focus ?? position(editor));
 	if (!range || lines.length < 3) return lines;
 
 	const visualLines = visualRows(editor, editor.lastWidth);
@@ -213,19 +250,21 @@ function registerRenderHook(
 	registration: RenderRegistration,
 	deps: SelectionDependencies,
 ): () => void {
-	const prototype = deps.baseEditor.prototype as EditorComponent & { render: (width: number) => string[] };
+	void deps;
+	const prototype = Object.getPrototypeOf(editor) as EditorComponent & { render: (width: number) => string[] };
 	let hook = renderHooks.get(prototype);
 	if (!hook) {
+		const ownDescriptor = Object.getOwnPropertyDescriptor(prototype, "render");
 		const original = prototype.render;
 		const registrations = new WeakMap<object, RenderRegistration>();
 		const wrapped = function (this: EditorComponent, width: number): string[] {
 			const rendered = original.call(this, width);
 			const current = registrations.get(this);
-			return current && isSelectableEditor(this, current.deps)
-				? highlightSelection(this, rendered, current.anchor, current.deps)
-				: rendered;
+			if (!current || !isSelectableEditor(this, current.deps)) return rendered;
+			current.textRows = Math.max(0, rendered.length - 2);
+			return highlightSelection(this, rendered, current, current.deps);
 		};
-		hook = { original, wrapped, registrations, count: 0 };
+		hook = { original, wrapped, registrations, ownDescriptor, count: 0 };
 		prototype.render = wrapped;
 		renderHooks.set(prototype, hook);
 	}
@@ -238,7 +277,10 @@ function registerRenderHook(
 		hook!.registrations.delete(editor);
 		hook!.count--;
 		if (hook!.count === 0) {
-			if (prototype.render === hook!.wrapped) prototype.render = hook!.original;
+			if (prototype.render === hook!.wrapped) {
+				if (hook!.ownDescriptor) Object.defineProperty(prototype, "render", hook!.ownDescriptor);
+				else delete (prototype as Partial<EditorComponent>).render;
+			}
 			renderHooks.delete(prototype);
 		}
 	};
@@ -298,6 +340,11 @@ function replaceRange(editor: SelectableEditor, range: TextRange, notify: boolea
 	if (notify) editor.onChange?.(editor.getText());
 }
 
+function nextGraphemeOffset(text: string, offset: number): number {
+	const grapheme = graphemeSegmenter.segment(text.slice(offset))[Symbol.iterator]().next().value?.segment;
+	return grapheme && grapheme !== "\n" ? offset + grapheme.length : offset;
+}
+
 function ownDescriptor(target: object, name: PropertyKey): PropertyDescriptor | undefined {
 	return Object.getOwnPropertyDescriptor(target, name);
 }
@@ -313,7 +360,7 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 	let active = true;
 	let suppressSnapshots = 0;
 	const redoStack: EditorSnapshot[] = [];
-	const registration: RenderRegistration = { deps };
+	const registration: RenderRegistration = { deps, textRows: 0 };
 	const unregisterRender = registerRenderHook(editor, registration, deps);
 	const handleDescriptor = ownDescriptor(editor, "handleInput");
 	const setTextDescriptor = ownDescriptor(editor, "setText");
@@ -326,13 +373,17 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 	const originalPushSnapshot = editor.pushUndoSnapshot.bind(editor);
 	const originalUndo = editor.undo.bind(editor);
 
-	const clear = (): void => {
-		if (!registration.anchor) return;
+	const clearState = (): void => {
 		registration.anchor = undefined;
+		registration.focus = undefined;
+	};
+	const clear = (): void => {
+		if (!registration.anchor && !registration.focus) return;
+		clearState();
 		editor.tui.requestRender();
 	};
 	const range = (): TextRange | undefined => registration.anchor
-		? normalizeRange(registration.anchor, position(editor))
+		? normalizeRange(registration.anchor, registration.focus ?? position(editor))
 		: undefined;
 	const pushEditSnapshot = (): void => {
 		redoStack.length = 0;
@@ -342,7 +393,7 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 		if (editor.undoStack.length === 0) return false;
 		const before = captureSnapshot(editor);
 		const undoLength = editor.undoStack.length;
-		registration.anchor = undefined;
+		clearState();
 		originalUndo();
 		if (editor.undoStack.length >= undoLength) return false;
 		redoStack.push(before);
@@ -352,7 +403,7 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 	const performRedo = (): boolean => {
 		const snapshot = redoStack.pop();
 		if (!snapshot) return false;
-		registration.anchor = undefined;
+		clearState();
 		originalPushSnapshot();
 		restoreSnapshot(editor, snapshot);
 		return true;
@@ -368,7 +419,9 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 		if (!action) return false;
 		if (!registration.anchor) {
 			registration.anchor = position(editor);
+			registration.focus = undefined;
 			editor.cancelAutocomplete();
+			clearScreenSelection();
 		}
 		action();
 		editor.tui.requestRender();
@@ -381,7 +434,7 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 		editor.exitHistoryBrowsing();
 		pushEditSnapshot();
 		replaceRange(editor, selected, notify);
-		registration.anchor = undefined;
+		clearState();
 		return selected;
 	};
 	const replaceThenHandle = (data: string): void => {
@@ -404,6 +457,13 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 		editor.tui.requestRender();
 	};
 
+	function clearScreenSelection(): void {
+		// Pi paints fullscreen mouse selections itself; drop its screen selection when
+		// this extension owns the selection so the two highlights do not overlap.
+		editor.tui.clearTextSelection?.();
+		editor.tui.requestRender();
+	}
+
 	editor.pushUndoSnapshot = () => {
 		if (suppressSnapshots > 0) {
 			suppressSnapshots--;
@@ -411,15 +471,25 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 		}
 		pushEditSnapshot();
 	};
+
+	let mouseAnchorOffset: number | undefined;
+	let mouseDragged = false;
+	let mouseWordSelected = false;
+	let lastPress: { x: number; y: number; time: number } | undefined;
+	let dragSelecting = false;
+	let autoScroll: { direction: 1 | -1; timer: ReturnType<typeof setInterval> } | undefined;
 	editor.undo = () => {
 		performUndo();
 	};
 
 	editor.handleInput = (data: string): void => {
 		if (!active) return originalHandleInput(data);
+		stopDragSelection();
 		if (deps.matchesKey(data, "ctrl+a")) {
 			editor.cancelAutocomplete();
 			registration.anchor = { line: 0, col: 0 };
+			const lastLine = editor.state.lines.length - 1;
+			registration.focus = { line: lastLine, col: editor.state.lines[lastLine]?.length ?? 0 };
 			editor.state.cursorLine = editor.state.lines.length - 1;
 			editor.state.cursorCol = editor.state.lines.at(-1)?.length ?? 0;
 			editor.preferredVisualCol = null;
@@ -443,7 +513,7 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 				clear();
 				return;
 			}
-			registration.anchor = undefined;
+			clearState();
 			originalHandleInput(data);
 			return;
 		}
@@ -511,8 +581,198 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 		originalHandleInput(data);
 	};
 
+	function currentCursor(): TextPosition {
+		return editor.getCursor?.() ?? position(editor);
+	}
+
+	function currentLines(): readonly string[] {
+		return editor.getLines?.() ?? editor.state.lines;
+	}
+
+	function visualLineCount(): number {
+		return visualRows(editor, editor.lastWidth).length;
+	}
+
+	function moveCursorByVisualLines(delta: number): void {
+		const rows = visualRows(editor, editor.lastWidth);
+		const cursor = currentCursor();
+		const current = Math.max(
+			0,
+			rows.findIndex(
+				(row, index) =>
+					row.logicalLine === cursor.line &&
+					cursor.col >= row.startCol &&
+					(cursor.col < row.startCol + row.length || rows[index + 1]?.logicalLine !== cursor.line),
+			),
+		);
+		// Clamped: Up on the first row would open Pi's prompt history and replace the text.
+		const target = Math.max(0, Math.min(rows.length - 1, current + Math.round(delta)));
+		const steps = target - current;
+		for (let step = 0; step < Math.abs(steps); step++) {
+			originalHandleInput(steps > 0 ? ARROW_DOWN : ARROW_UP);
+		}
+	}
+
+	function setMouseSelection(start: number, end: number): void {
+		const text = editor.getText();
+		registration.anchor = offsetToCursor(text, start);
+		registration.focus = offsetToCursor(text, end);
+	}
+
+	function extendMouseSelection(): void {
+		if (mouseAnchorOffset === undefined) return;
+		const text = editor.getText();
+		const focus = cursorToOffset(text, currentCursor());
+		mouseDragged = focus !== mouseAnchorOffset;
+		if (!mouseDragged) {
+			clearState();
+			return;
+		}
+		const end = nextGraphemeOffset(text, Math.max(mouseAnchorOffset, focus));
+		if (focus > mouseAnchorOffset) setMouseSelection(mouseAnchorOffset, end);
+		else setMouseSelection(focus, end);
+	}
+
+	function stopAutoScroll(): void {
+		if (autoScroll) clearInterval(autoScroll.timer);
+		autoScroll = undefined;
+	}
+
+	function stopDragSelection(): void {
+		stopAutoScroll();
+		dragSelecting = false;
+	}
+
+	function startAutoScroll(direction: 1 | -1): void {
+		if (autoScroll?.direction === direction) return;
+		stopAutoScroll();
+		const timer = setInterval(() => {
+			if (mouseAnchorOffset === undefined) {
+				stopAutoScroll();
+				return;
+			}
+			moveCursorByVisualLines(direction);
+			extendMouseSelection();
+			editor.tui.requestRender();
+		}, AUTOSCROLL_INTERVAL_MS);
+		(timer as { unref?: () => void }).unref?.();
+		autoScroll = { direction, timer };
+	}
+
+	function finishDragSelection(): void {
+		const selected = range();
+		stopDragSelection();
+		mouseAnchorOffset = undefined;
+		mouseDragged = false;
+		mouseWordSelected = false;
+		if (!selected) return;
+		if (editor.tui.getCopyOnSelect?.() === true) {
+			const displayed = extractRange(currentLines(), selected);
+			const expanded = editor.expandPasteMarkers(displayed);
+			void editor.tui.copyTextToClipboard?.(expanded)?.catch(() => undefined);
+		}
+	}
+
+	function installMouseHandling(): () => void {
+		const originalHandleMouse = editor.handleMouse?.bind(editor);
+		if (!originalHandleMouse) return () => undefined;
+		const mouseDescriptor = ownDescriptor(editor, "handleMouse");
+
+		function handleDragSelection(event: TuiMouseEvent): TuiMouseEventResult {
+			if (event.type === "release") {
+				finishDragSelection();
+				return { handled: true };
+			}
+			if (event.type === "drag") {
+				if (event.y < 1 || event.y > registration.textRows) {
+					if (visualLineCount() <= registration.textRows) {
+						moveCursorByVisualLines(event.y < 1 ? -registration.textRows : registration.textRows);
+						extendMouseSelection();
+					}
+					startAutoScroll(event.y < 1 ? -1 : 1);
+				} else {
+					stopAutoScroll();
+					originalHandleMouse({ ...event, type: "click" });
+					extendMouseSelection();
+				}
+			}
+			return { handled: true, capture: true };
+		}
+
+		editor.handleMouse = (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
+			if (editor.tui.mode !== "fullscreen") return originalHandleMouse(event);
+			if (editor.isShowingAutocomplete?.()) {
+				clearState();
+				mouseAnchorOffset = undefined;
+				mouseDragged = false;
+				return originalHandleMouse(event);
+			}
+
+			if (event.type === "wheel") {
+				if (visualLineCount() <= registration.textRows) return originalHandleMouse(event);
+				clearState();
+				clearScreenSelection();
+				moveCursorByVisualLines(event.wheelDelta ?? 0);
+				return { handled: true };
+			}
+			if (dragSelecting) return handleDragSelection(event);
+
+			if (event.type === "release" && mouseAnchorOffset !== undefined) {
+				if (!mouseDragged && !mouseWordSelected) clearState();
+				mouseWordSelected = false;
+				mouseAnchorOffset = undefined;
+				mouseDragged = false;
+				return undefined;
+			}
+
+			if (event.type === "drag" && event.button === "left" && mouseAnchorOffset !== undefined) {
+				lastPress = undefined;
+				mouseWordSelected = false;
+				clearScreenSelection();
+				dragSelecting = true;
+				return handleDragSelection(event);
+			}
+
+			if (event.button !== "left" || event.y <= 0 || event.y > registration.textRows) {
+				return originalHandleMouse(event);
+			}
+
+			if (event.type === "press") {
+				clearState();
+				mouseDragged = false;
+				originalHandleMouse({ ...event, type: "click" });
+				const now = Date.now();
+				const isDoubleClick = lastPress !== undefined &&
+					now - lastPress.time < 500 && lastPress.x === event.x && lastPress.y === event.y;
+				lastPress = isDoubleClick ? undefined : { x: event.x, y: event.y, time: now };
+				mouseWordSelected = isDoubleClick;
+				if (isDoubleClick) {
+					const cursor = currentCursor();
+					const lineText = currentLines()[cursor.line] ?? "";
+					const word = [...wordSegmenter.segment(lineText)]
+						.find((part) => part.index <= cursor.col && cursor.col < part.index + part.segment.length);
+					if (word?.isWordLike) {
+						const text = editor.getText();
+						const start = cursorToOffset(text, { line: cursor.line, col: word.index });
+						setMouseSelection(start, start + word.segment.length);
+					}
+				}
+				mouseAnchorOffset = cursorToOffset(editor.getText(), currentCursor());
+				editor.tui.setFocus?.(editor);
+				editor.tui.requestRender();
+				return undefined;
+			}
+
+			return originalHandleMouse(event);
+		};
+
+		return () => restoreProperty(editor, "handleMouse", mouseDescriptor);
+	}
+
+	const uninstallMouse = installMouseHandling();
+
 	editor.setText = (text: string): void => {
-		registration.anchor = undefined;
+		clearState();
 		redoStack.length = 0;
 		originalSetText(text);
 	};
@@ -533,6 +793,8 @@ export function installPromptSelection(editor: EditorComponent, deps: SelectionD
 		dispose() {
 			if (!active) return;
 			active = false;
+			stopDragSelection();
+			uninstallMouse();
 			unregisterRender();
 			restoreProperty(editor, "handleInput", handleDescriptor);
 			restoreProperty(editor, "setText", setTextDescriptor);

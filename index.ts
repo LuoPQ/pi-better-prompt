@@ -106,7 +106,11 @@ export default function betterPrompt(pi: ExtensionAPI): void {
 					clearSelection: () => installed.clearSelection(),
 				});
 				mouseInstallation?.dispose();
-				mouseInstallation = installPromptMouse(tui, { cursorMarker: CURSOR_MARKER, visibleWidth });
+				// Pi 1.11+ forwards mouse events to the editor, where the selection
+				// implementation handles drag, double-click and wheel itself.
+				mouseInstallation = typeof installed.editor.handleMouse === "function"
+					? undefined
+					: installPromptMouse(tui, { cursorMarker: CURSOR_MARKER, visibleWidth });
 				return installed.editor;
 			},
 		));
