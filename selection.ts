@@ -1,4 +1,5 @@
 import {
+	copyToClipboard,
 	CustomEditor,
 	type KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -29,6 +30,17 @@ const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
 
 export type Selection = { anchor: number; focus: number };
+
+export interface SelectionEditorOptions {
+	copyText?: (text: string) => Promise<void>;
+	onCopyError?: (error: unknown) => void;
+}
+
+type EditorSnapshot = {
+	state: { lines: string[]; cursorLine: number; cursorCol: number };
+	pastes: Map<number, string>;
+	pasteCounter: number;
+};
 
 type VisualSegment = {
 	text: string;
@@ -97,10 +109,28 @@ export class SelectionEditor extends CustomEditor {
 	// Once a drag starts, the extension owns the selection: Pi's own one is tied to screen cells and cannot follow a scrolling prompt.
 	private dragSelecting = false;
 	private autoScroll?: { direction: 1 | -1; timer: ReturnType<typeof setInterval> };
+	private redoStack: EditorSnapshot[] = [];
+	private readonly copyText: (text: string) => Promise<void>;
+	private readonly onCopyError: (error: unknown) => void;
+	private readonly basePushUndoSnapshot: () => void;
 
-	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) {
+	constructor(
+		tui: TUI,
+		theme: EditorTheme,
+		keybindings: KeybindingsManager,
+		options: SelectionEditorOptions = {},
+	) {
 		super(tui, theme, keybindings);
 		this.editorKeybindings = keybindings;
+		this.copyText = options.copyText ?? copyToClipboard;
+		this.onCopyError = options.onCopyError ?? (() => undefined);
+		const editor = this as unknown as { pushUndoSnapshot(): void };
+		this.basePushUndoSnapshot = editor.pushUndoSnapshot.bind(this);
+		// Any new edit invalidates the redo history, matching standard editor behavior.
+		editor.pushUndoSnapshot = () => {
+			this.redoStack = [];
+			this.basePushUndoSnapshot();
+		};
 	}
 
 	handleInput(data: string): void {
@@ -108,6 +138,19 @@ export class SelectionEditor extends CustomEditor {
 		if (this.isShowingAutocomplete()) {
 			this.selection = undefined;
 			super.handleInput(data);
+			return;
+		}
+
+		if (matchesKey(data, "ctrl+a")) {
+			this.selectAll();
+			return;
+		}
+		if (matchesKey(data, "ctrl+shift+z")) {
+			if (!this.performRedo()) super.handleInput(data);
+			return;
+		}
+		if (matchesKey(data, "ctrl+z")) {
+			this.performUndo();
 			return;
 		}
 
@@ -137,53 +180,160 @@ export class SelectionEditor extends CustomEditor {
 		const range = this.selection
 			? selectionRange(this.selection.anchor, this.selection.focus)
 			: undefined;
-		if (
-			range &&
-			range.start < range.end &&
-			(this.editorKeybindings.matches(data, "tui.editor.deleteCharBackward") ||
+		if (range && range.start < range.end) {
+			if (matchesKey(data, "ctrl+x")) {
+				this.cutSelection(range);
+				return;
+			}
+			if (this.editorKeybindings.matches(data, "tui.input.copy")) {
+				void this.copyText(this.selectedText(range)).catch(this.onCopyError);
+				return;
+			}
+			if (
+				this.editorKeybindings.matches(data, "tui.editor.deleteCharBackward") ||
 				this.editorKeybindings.matches(data, "tui.editor.deleteCharForward") ||
 				matchesKey(data, "shift+space") ||
 				decodeKittyPrintable(data) !== undefined ||
-				(data.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(data)))
-		) {
-			const replacement = this.editorKeybindings.matches(data, "tui.editor.deleteCharBackward") ||
-				this.editorKeybindings.matches(data, "tui.editor.deleteCharForward")
-				? ""
-				: matchesKey(data, "shift+space") ? " " : decodeKittyPrintable(data) ?? data;
-			const result = removeRange(this.getText(), range.start, range.end);
-			result.text = result.text.slice(0, result.cursor) + replacement + result.text.slice(result.cursor);
-			result.cursor += replacement.length;
-			const pasteState = this as unknown as {
-				pastes: Map<number, string>;
-				pasteCounter: number;
-			};
-			const pastes = new Map(pasteState.pastes);
-			const pasteCounter = pasteState.pasteCounter;
-			this.selection = undefined;
-			this.setText(result.text);
-			// Pi exposes no public way to clear fullscreen selection; remove this when it does.
-			if (this.tui.mode === "fullscreen") {
-				(this.tui as unknown as { clearTextSelection?: () => void }).clearTextSelection?.();
-				this.tui.requestRender();
+				(data.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(data))
+			) {
+				const replacement = this.editorKeybindings.matches(data, "tui.editor.deleteCharBackward") ||
+					this.editorKeybindings.matches(data, "tui.editor.deleteCharForward")
+					? ""
+					: matchesKey(data, "shift+space") ? " " : decodeKittyPrintable(data) ?? data;
+				this.replaceSelection(range, replacement);
+				return;
 			}
-			// Pi's setText clears its private paste registry; preserve surviving IDs until Pi adds range edits.
-			const remainingPasteIds = new Set(
-				[...result.text.matchAll(/\[paste #(\d+)(?: \+\d+ lines| \d+ chars)?\]/g)].map(([, id]) => Number(id)),
-			);
-			pasteState.pastes = new Map([...pastes].filter(([id]) => remainingPasteIds.has(id)));
-			pasteState.pasteCounter = pasteCounter;
-			let offset = cursorToOffset(this.getText(), this.getCursor());
-			while (offset > result.cursor) {
-				super.handleInput(LEFT);
-				const nextOffset = cursorToOffset(this.getText(), this.getCursor());
-				if (nextOffset >= offset) break;
-				offset = nextOffset;
-			}
-			return;
 		}
 
 		this.selection = undefined;
 		super.handleInput(data);
+	}
+
+	private selectAll(): void {
+		const text = this.getText();
+		this.selection = { anchor: 0, focus: text.length };
+		const editor = this as unknown as {
+			state: { lines: string[]; cursorLine: number; cursorCol: number };
+			preferredVisualCol: unknown;
+			snappedFromCursorCol: unknown;
+			lastAction: unknown;
+			cancelAutocomplete(): void;
+		};
+		editor.cancelAutocomplete();
+		editor.state.cursorLine = Math.max(0, editor.state.lines.length - 1);
+		editor.state.cursorCol = editor.state.lines.at(-1)?.length ?? 0;
+		editor.preferredVisualCol = null;
+		editor.snappedFromCursorCol = null;
+		editor.lastAction = null;
+		this.tui.requestRender();
+	}
+
+	private selectedText(range: { start: number; end: number }): string {
+		const displayed = this.getText().slice(range.start, range.end);
+		const editor = this as unknown as { expandPasteMarkers?(text: string): string };
+		return editor.expandPasteMarkers?.(displayed) ?? displayed;
+	}
+
+	private cutSelection(range: { start: number; end: number }): void {
+		const capturedText = this.getText();
+		const capturedRange = { ...range };
+		void this.copyText(this.selectedText(range))
+			.then(() => {
+				if (this.getText() !== capturedText || !this.selection) return;
+				const current = selectionRange(this.selection.anchor, this.selection.focus);
+				if (current.start !== capturedRange.start || current.end !== capturedRange.end) return;
+				this.replaceSelection(current, "");
+			})
+			.catch(this.onCopyError);
+	}
+
+	private replaceSelection(range: { start: number; end: number }, replacement: string): void {
+		const result = removeRange(this.getText(), range.start, range.end);
+		result.text = result.text.slice(0, result.cursor) + replacement + result.text.slice(result.cursor);
+		result.cursor += replacement.length;
+		const pasteState = this as unknown as {
+			pastes: Map<number, string>;
+			pasteCounter: number;
+		};
+		const pastes = new Map(pasteState.pastes);
+		const pasteCounter = pasteState.pasteCounter;
+		this.selection = undefined;
+		this.setText(result.text);
+		// Pi exposes no public way to clear fullscreen selection; remove this when it does.
+		if (this.tui.mode === "fullscreen") {
+			(this.tui as unknown as { clearTextSelection?: () => void }).clearTextSelection?.();
+			this.tui.requestRender();
+		}
+		// Pi's setText clears its private paste registry; preserve surviving IDs until Pi adds range edits.
+		const remainingPasteIds = new Set(
+			[...result.text.matchAll(/\[paste #(\d+)(?: \+\d+ lines| \d+ chars)?\]/g)].map(([, id]) => Number(id)),
+		);
+		pasteState.pastes = new Map([...pastes].filter(([id]) => remainingPasteIds.has(id)));
+		pasteState.pasteCounter = pasteCounter;
+		let offset = cursorToOffset(this.getText(), this.getCursor());
+		while (offset > result.cursor) {
+			super.handleInput(LEFT);
+			const nextOffset = cursorToOffset(this.getText(), this.getCursor());
+			if (nextOffset >= offset) break;
+			offset = nextOffset;
+		}
+	}
+
+	private captureSnapshot(): EditorSnapshot {
+		const editor = this as unknown as {
+			state: EditorSnapshot["state"];
+			pastes: Map<number, string>;
+			pasteCounter: number;
+		};
+		return structuredClone({
+			state: editor.state,
+			pastes: editor.pastes,
+			pasteCounter: editor.pasteCounter,
+		});
+	}
+
+	private performUndo(): boolean {
+		const editor = this as unknown as { undoStack: unknown[]; undo(): void };
+		if (editor.undoStack.length === 0) return false;
+		const before = this.captureSnapshot();
+		const undoLength = editor.undoStack.length;
+		this.selection = undefined;
+		editor.undo();
+		if (editor.undoStack.length >= undoLength) return false;
+		this.redoStack.push(before);
+		this.tui.requestRender();
+		return true;
+	}
+
+	private performRedo(): boolean {
+		const snapshot = this.redoStack.pop();
+		if (!snapshot) return false;
+		this.selection = undefined;
+		this.basePushUndoSnapshot();
+		const editor = this as unknown as {
+			state: EditorSnapshot["state"];
+			pastes: Map<number, string>;
+			pasteCounter: number;
+			lastAction: unknown;
+			preferredVisualCol: unknown;
+			snappedFromCursorCol: unknown;
+			removedTrigger?: unknown;
+			cancelAutocomplete(): void;
+			exitHistoryBrowsing(): void;
+			onChange?: (text: string) => void;
+		};
+		Object.assign(editor.state, snapshot.state);
+		editor.pastes = snapshot.pastes;
+		editor.pasteCounter = snapshot.pasteCounter;
+		editor.lastAction = null;
+		editor.preferredVisualCol = null;
+		editor.snappedFromCursorCol = null;
+		if ("removedTrigger" in editor) editor.removedTrigger = undefined;
+		editor.cancelAutocomplete();
+		editor.exitHistoryBrowsing();
+		editor.onChange?.(this.getText());
+		this.tui.requestRender();
+		return true;
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

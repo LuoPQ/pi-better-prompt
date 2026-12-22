@@ -12,15 +12,15 @@ import {
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import type { CustomEditor, KeybindingsManager as PiKeybindingsManager } from "@earendil-works/pi-coding-agent";
-import { SelectionEditor } from "./selection.ts";
+import { SelectionEditor, type SelectionEditorOptions } from "./selection.ts";
 
-function createEditor(mode: "fullscreen" | "regular" = "fullscreen", tuiOverride?: TUI) {
+function createEditor(mode: "fullscreen" | "regular" = "fullscreen", tuiOverride?: TUI, options: SelectionEditorOptions = {}) {
   const tui = tuiOverride ?? ({ mode, terminal: { rows: 24 }, requestRender() {}, setFocus() {} } as unknown as TUI);
   const theme = { borderColor: (value: string) => value, selectList: {} } as EditorTheme;
   const keybindings = new KeybindingsManager(TUI_KEYBINDINGS);
   setKeybindings(keybindings);
   return {
-    editor: new SelectionEditor(tui, theme, keybindings as unknown as PiKeybindingsManager) as CustomEditor,
+    editor: new SelectionEditor(tui, theme, keybindings as unknown as PiKeybindingsManager, options) as CustomEditor,
     tui,
   };
 }
@@ -487,4 +487,74 @@ test("falls back to buildVisualLineMap on older Pi hosts", () => {
 
   assert.deepEqual(legacy.visualLines(18), [{ logicalLine: 0, startCol: 0, length: 6 }]);
   assert.equal(receivedWidth, 18);
+});
+
+test("Ctrl+A selects all, Ctrl+C copies, and typing replaces the whole prompt", async () => {
+  const copied: string[] = [];
+  const { editor } = createEditor("fullscreen", undefined, {
+    copyText: async (text) => { copied.push(text); },
+  });
+  editor.setText("hello");
+  editor.render(20);
+  editor.handleInput("\x01");
+  assert.match(editor.render(20)[1]!, /\x1b\[7mhello\x1b\[0m/);
+  editor.handleInput("\x03");
+  await Promise.resolve();
+  assert.deepEqual(copied, ["hello"]);
+  editor.handleInput("Z");
+  assert.equal(editor.getText(), "Z");
+});
+
+test("Ctrl+Z undoes and Ctrl+Shift+Z redoes selection replacements", () => {
+  const { editor } = createEditor();
+  editor.setText("hello");
+  editor.render(20);
+  editor.handleInput("\x01");
+  editor.handleInput("Z");
+  assert.equal(editor.getText(), "Z");
+  editor.handleInput("\x1a");
+  assert.equal(editor.getText(), "hello");
+  editor.handleInput("\x1b[122;6u");
+  assert.equal(editor.getText(), "Z");
+  editor.handleInput("\x1a");
+  assert.equal(editor.getText(), "hello");
+});
+
+test("Ctrl+X copies and removes the selection as one undoable edit", async () => {
+  const copied: string[] = [];
+  const { editor } = createEditor("fullscreen", undefined, {
+    copyText: async (text) => { copied.push(text); },
+  });
+  editor.setText("hello");
+  editor.render(20);
+  editor.handleInput("\x1b[1;2D");
+  editor.handleInput("\x1b[1;2D");
+  editor.handleInput("\x18");
+  await Promise.resolve();
+  assert.deepEqual(copied, ["lo"]);
+  assert.equal(editor.getText(), "hel");
+  editor.handleInput("\x1a");
+  assert.equal(editor.getText(), "hello");
+});
+
+test("Ctrl+X without a selection leaves Pi's action alone", () => {
+  const copied: string[] = [];
+  const { editor } = createEditor("fullscreen", undefined, {
+    copyText: async (text) => { copied.push(text); },
+  });
+  editor.setText("hello");
+  editor.render(20);
+  editor.handleInput("\x18");
+  assert.equal(editor.getText(), "hello");
+  assert.deepEqual(copied, []);
+});
+
+test("Ctrl+A moves the cursor to the end of a multiline prompt", () => {
+  const { editor } = createEditor();
+  editor.setText("one\ntwo");
+  editor.state.cursorLine = 0;
+  editor.state.cursorCol = 0;
+  editor.render(20);
+  editor.handleInput("\x01");
+  assert.deepEqual(editor.getCursor(), { line: 1, col: 3 });
 });

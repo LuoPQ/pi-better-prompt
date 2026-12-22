@@ -57,7 +57,12 @@ export default function betterPrompt(pi: ExtensionAPI): void {
 			submitScrollInstallation = undefined;
 			activeEditor?.dispose();
 			activeEditor = undefined;
-			const editor = new SelectionEditor(tui, theme, keybindings);
+			const editor = new SelectionEditor(tui, theme, keybindings, {
+				onCopyError: (error) => {
+					const message = error instanceof Error ? error.message : String(error);
+					ctx.ui.notify(`Could not copy prompt selection: ${message}`, "warning");
+				},
+			});
 			const installed = installGlobalHistory(editor, prompts, record);
 			activeEditor = installed;
 			submitScrollInstallation = installPromptSubmitScroll(installed.editor, tui);
