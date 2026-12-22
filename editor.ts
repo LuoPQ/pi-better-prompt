@@ -1,14 +1,8 @@
 import type { EditorComponent } from "@earendil-works/pi-tui";
-import {
-	installPromptSelection,
-	type SelectionDependencies,
-	type PromptSelection,
-} from "./selection.ts";
 
 export interface GlobalHistoryEditor {
 	editor: EditorComponent;
 	addInteractive(input: string): void;
-	clearSelection(): void;
 	dispose(): void;
 }
 
@@ -66,12 +60,8 @@ function installSlashCommandCapture(
 export function installGlobalHistory(
 	editor: EditorComponent,
 	prompts: readonly string[],
-	selectionDependencies?: SelectionDependencies,
 	recordSlashCommand?: (input: string) => void | Promise<void>,
 ): GlobalHistoryEditor {
-	const selection: PromptSelection | undefined = selectionDependencies
-		? installPromptSelection(editor, selectionDependencies)
-		: undefined;
 	const disposeSlashCommandCapture = recordSlashCommand
 		? installSlashCommandCapture(editor, recordSlashCommand)
 		: () => undefined;
@@ -92,14 +82,10 @@ export function installGlobalHistory(
 		addInteractive(input: string) {
 			if (active) addToHistory?.(input);
 		},
-		clearSelection() {
-			if (active) selection?.clear();
-		},
 		dispose() {
 			if (!active) return;
 			active = false;
 			disposeSlashCommandCapture();
-			selection?.dispose();
 			if (addToHistory) editor.addToHistory = addToHistory;
 		},
 	};

@@ -1,343 +1,83 @@
-import type { EditorComponent, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import {
+	CustomEditor,
+	type KeybindingsManager,
+} from "@earendil-works/pi-coding-agent";
+import {
+	CURSOR_MARKER,
+	decodeKittyPrintable,
+	matchesKey,
+	sliceByColumn,
+	visibleWidth,
+	type EditorTheme,
+	type TUI,
+	type TuiMouseEvent,
+	type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
 
-export interface TextPosition {
-	line: number;
-	col: number;
-}
+// Keyboard and fullscreen mouse selection are ported from pi-editor-selection:
+// https://github.com/Gybra/pi-editor-selection (MIT, see THIRD_PARTY_NOTICES.md).
 
-export interface TextRange {
-	start: TextPosition;
-	end: TextPosition;
-}
-
-interface EditorState {
-	lines: string[];
-	cursorLine: number;
-	cursorCol: number;
-}
-
-interface LayoutLine {
-	logicalLine: number;
-	startCol: number;
-	length: number;
-}
-
-interface VisualLayout {
-	rows: LayoutLine[];
-}
-
-interface EditorSnapshot {
-	state: EditorState;
-	pastes: Map<number, string>;
-	pasteCounter: number;
-}
-
-interface SelectableEditor extends EditorComponent {
-	state: EditorState;
-	lastWidth: number;
-	scrollOffset: number;
-	paddingX: number;
-	lastAction: unknown;
-	preferredVisualCol: unknown;
-	snappedFromCursorCol: unknown;
-	historyIndex?: number;
-	historyDraft?: unknown;
-	pastes: Map<number, string>;
-	pasteCounter: number;
-	undoStack: { readonly length: number };
-	tui: {
-		requestRender(): void;
-		mode?: string;
-		hasActiveSelection?(): boolean;
-		clearTextSelection?(): void;
-		getCopyOnSelect?(): boolean;
-		copyTextToClipboard?(text: string): Promise<unknown>;
-		setFocus?(component: unknown): void;
-	};
-	moveCursor(deltaLine: number, deltaCol: number): void;
-	moveToLineStart(): void;
-	moveToLineEnd(): void;
-	/** Pi 0.84–1.9 */
-	buildVisualLineMap?(width: number): LayoutLine[];
-	/** Pi 1.10+ */
-	getVisualLayout?(width: number): VisualLayout;
-	pushUndoSnapshot(): void;
-	undo(): void;
-	cancelAutocomplete(): void;
-	exitHistoryBrowsing(): void;
-	expandPasteMarkers(text: string): string;
-	insertTextAtCursor?(text: string): void;
-	focused?: boolean;
-	getCursor?(): TextPosition;
-	getLines?(): string[];
-	getPaddingX?(): number;
-	isShowingAutocomplete?(): boolean;
-	handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
-}
-
-export type EditorConstructor = new (...args: any[]) => EditorComponent;
-
-export interface SelectionDependencies {
-	baseEditor: EditorConstructor;
-	matchesKey(data: string, key: string): boolean;
-	matchesAction(data: string, action: string): boolean;
-	decodePrintable(data: string): string | undefined;
-	visibleWidth(text: string): number;
-	sliceByColumn(text: string, start: number, width: number, strict?: boolean): string;
-	copyText(text: string): Promise<void>;
-	onCopyError(error: unknown): void;
-}
-
-export interface PromptSelection {
-	supported: boolean;
-	clear(): void;
-	dispose(): void;
-}
-
-interface RenderRegistration {
-	anchor?: TextPosition;
-	focus?: TextPosition;
-	textRows: number;
-	deps: SelectionDependencies;
-}
-
-interface RenderHook {
-	original: (this: EditorComponent, width: number) => string[];
-	wrapped: (this: EditorComponent, width: number) => string[];
-	registrations: WeakMap<object, RenderRegistration>;
-	ownDescriptor?: PropertyDescriptor;
-	count: number;
-}
-
-const renderHooks = new WeakMap<object, RenderHook>();
-const ARROW_LEFT = "\x1b[D";
-const ARROW_RIGHT = "\x1b[C";
-const ARROW_UP = "\x1b[A";
-const ARROW_DOWN = "\x1b[B";
+// Pi's internal fake-cursor markers (converted to [7m/[27m by pi-tui resolveFakeCursors).
+const FAKE_CURSOR_START = "\x1b_pi:fc\x07";
+const FAKE_CURSOR_END = "\x1b_pi:/fc\x07";
+const LEFT = "\x1b[D";
+const RIGHT = "\x1b[C";
+const UP = "\x1b[A";
+const DOWN = "\x1b[B";
 const AUTOSCROLL_INTERVAL_MS = 50;
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
-const PASTE_MARKER = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/g;
-const DELETION_ACTIONS = [
-	"tui.editor.deleteCharBackward",
-	"tui.editor.deleteCharForward",
-	"tui.editor.deleteWordBackward",
-	"tui.editor.deleteWordForward",
-	"tui.editor.deleteToLineStart",
-	"tui.editor.deleteToLineEnd",
-] as const;
-const REPLACEMENT_ACTIONS = ["tui.input.newLine", "tui.editor.yank", "tui.editor.yankPop"] as const;
 
-export function comparePositions(a: TextPosition, b: TextPosition): number {
-	return a.line === b.line ? a.col - b.col : a.line - b.line;
-}
+export type Selection = { anchor: number; focus: number };
 
-export function normalizeRange(a: TextPosition, b: TextPosition): TextRange | undefined {
-	if (comparePositions(a, b) === 0) return undefined;
-	return comparePositions(a, b) < 0 ? { start: a, end: b } : { start: b, end: a };
-}
+type VisualSegment = {
+	text: string;
+	start: number;
+	end: number;
+	line: number;
+	lineStart: number;
+	lineEnd: number;
+	last: boolean;
+};
 
-export function extractRange(lines: readonly string[], range: TextRange): string {
-	if (range.start.line === range.end.line) {
-		return (lines[range.start.line] ?? "").slice(range.start.col, range.end.col);
-	}
-	return [
-		(lines[range.start.line] ?? "").slice(range.start.col),
-		...lines.slice(range.start.line + 1, range.end.line),
-		(lines[range.end.line] ?? "").slice(0, range.end.col),
-	].join("\n");
-}
-
-export function cursorToOffset(text: string, { line, col }: TextPosition): number {
+export function cursorToOffset(text: string, { line, col }: { line: number; col: number }): number {
 	const lines = text.split("\n");
 	const lineIndex = Math.max(0, Math.min(Math.trunc(line) || 0, lines.length - 1));
 	const column = Math.max(0, Math.min(Math.trunc(col) || 0, lines[lineIndex]!.length));
 	return lines.slice(0, lineIndex).reduce((offset, value) => offset + value.length + 1, 0) + column;
 }
 
-export function offsetToCursor(text: string, offset: number): TextPosition {
+export function offsetToCursor(text: string, offset: number): { line: number; col: number } {
 	const position = Math.max(0, Math.min(Math.trunc(offset) || 0, text.length));
 	const before = text.slice(0, position).split("\n");
 	return { line: before.length - 1, col: before.at(-1)!.length };
 }
 
-function position(editor: SelectableEditor): TextPosition {
-	return { line: editor.state.cursorLine, col: editor.state.cursorCol };
+export function selectionRange(anchor: number, focus: number): { start: number; end: number } {
+	return { start: Math.min(anchor, focus), end: Math.max(anchor, focus) };
 }
 
-function isSelectableEditor(editor: EditorComponent, _deps: SelectionDependencies): editor is SelectableEditor {
-	const value = editor as Partial<SelectableEditor>;
-	return Boolean(
-		value.state &&
-		Array.isArray(value.state.lines) &&
-		typeof value.state.cursorLine === "number" &&
-		typeof value.state.cursorCol === "number" &&
-		typeof value.moveCursor === "function" &&
-		typeof value.moveToLineStart === "function" &&
-		typeof value.moveToLineEnd === "function" &&
-		(typeof value.buildVisualLineMap === "function" || typeof value.getVisualLayout === "function") &&
-		typeof value.pushUndoSnapshot === "function" &&
-		typeof value.undo === "function" &&
-		value.undoStack &&
-		typeof value.undoStack.length === "number" &&
-		value.pastes instanceof Map &&
-		typeof value.pasteCounter === "number" &&
-		typeof value.cancelAutocomplete === "function" &&
-		typeof value.exitHistoryBrowsing === "function" &&
-		typeof value.expandPasteMarkers === "function" &&
-		value.tui &&
-		typeof value.tui.requestRender === "function",
-	);
+export function removeRange(text: string, anchor: number, focus: number): { text: string; cursor: number } {
+	const { start, end } = selectionRange(anchor, focus);
+	return { text: text.slice(0, start) + text.slice(end), cursor: start };
 }
 
-function visualRows(editor: SelectableEditor, width: number): LayoutLine[] {
-	if (typeof editor.getVisualLayout === "function") {
-		const layout = editor.getVisualLayout(width);
-		if (layout && Array.isArray(layout.rows)) return layout.rows;
-	}
-	if (typeof editor.buildVisualLineMap === "function") return editor.buildVisualLineMap(width);
-	return [];
+export function extendSelection(
+	selection: Selection | undefined,
+	previousOffset: number,
+	nextOffset: number,
+): Selection {
+	return { anchor: selection?.anchor ?? previousOffset, focus: nextOffset };
 }
 
-function reverseVideo(text: string): string {
-	const reasserted = text.replace(/\x1b\[[0-?]*[ -/]*m/g, (code) => `${code}\x1b[7m`);
-	return `\x1b[7m${reasserted}\x1b[27m`;
-}
-
-function highlightSelection(
-	editor: SelectableEditor,
-	lines: string[],
-	registration: RenderRegistration,
-	deps: SelectionDependencies,
-): string[] {
-	const anchor = registration.anchor;
-	if (!anchor) return lines;
-	const range = normalizeRange(anchor, registration.focus ?? position(editor));
-	if (!range || lines.length < 3) return lines;
-
-	const visualLines = visualRows(editor, editor.lastWidth);
-	const offset = Math.max(0, editor.scrollOffset);
-	const bodyCount = Math.min(visualLines.length - offset, lines.length - 2);
-	const result = [...lines];
-	for (let bodyIndex = 0; bodyIndex < bodyCount; bodyIndex++) {
-		const visual = visualLines[offset + bodyIndex];
-		if (!visual || visual.logicalLine < range.start.line || visual.logicalLine > range.end.line) continue;
-		const logicalText = editor.state.lines[visual.logicalLine] ?? "";
-		const visualStart = visual.startCol;
-		const visualEnd = visual.startCol + visual.length;
-		const selectedStart = Math.max(visualStart, visual.logicalLine === range.start.line ? range.start.col : 0);
-		const selectedEnd = Math.min(
-			visualEnd,
-			visual.logicalLine === range.end.line ? range.end.col : logicalText.length,
-		);
-		if (selectedEnd <= selectedStart) continue;
-
-		const startColumn = editor.paddingX + deps.visibleWidth(logicalText.slice(visualStart, selectedStart));
-		const selectedWidth = deps.visibleWidth(logicalText.slice(selectedStart, selectedEnd));
-		if (selectedWidth <= 0) continue;
-		const rendered = result[bodyIndex + 1] ?? "";
-		const renderedWidth = deps.visibleWidth(rendered);
-		const before = deps.sliceByColumn(rendered, 0, startColumn, true);
-		const selected = deps.sliceByColumn(rendered, startColumn, selectedWidth, true);
-		const after = deps.sliceByColumn(rendered, startColumn + selectedWidth, Math.max(0, renderedWidth - startColumn - selectedWidth), true);
-		result[bodyIndex + 1] = `${before}${reverseVideo(selected)}${after}`;
-	}
-	return result;
-}
-
-function registerRenderHook(
-	editor: SelectableEditor,
-	registration: RenderRegistration,
-	deps: SelectionDependencies,
-): () => void {
-	void deps;
-	const prototype = Object.getPrototypeOf(editor) as EditorComponent & { render: (width: number) => string[] };
-	let hook = renderHooks.get(prototype);
-	if (!hook) {
-		const ownDescriptor = Object.getOwnPropertyDescriptor(prototype, "render");
-		const original = prototype.render;
-		const registrations = new WeakMap<object, RenderRegistration>();
-		const wrapped = function (this: EditorComponent, width: number): string[] {
-			const rendered = original.call(this, width);
-			const current = registrations.get(this);
-			if (!current || !isSelectableEditor(this, current.deps)) return rendered;
-			current.textRows = Math.max(0, rendered.length - 2);
-			return highlightSelection(this, rendered, current, current.deps);
-		};
-		hook = { original, wrapped, registrations, ownDescriptor, count: 0 };
-		prototype.render = wrapped;
-		renderHooks.set(prototype, hook);
-	}
-	hook.registrations.set(editor, registration);
-	hook.count++;
-	let active = true;
-	return () => {
-		if (!active) return;
-		active = false;
-		hook!.registrations.delete(editor);
-		hook!.count--;
-		if (hook!.count === 0) {
-			if (prototype.render === hook!.wrapped) {
-				if (hook!.ownDescriptor) Object.defineProperty(prototype, "render", hook!.ownDescriptor);
-				else delete (prototype as Partial<EditorComponent>).render;
-			}
-			renderHooks.delete(prototype);
-		}
-	};
-}
-
-function captureSnapshot(editor: SelectableEditor): EditorSnapshot {
-	return structuredClone({
-		state: editor.state,
-		pastes: editor.pastes,
-		pasteCounter: editor.pasteCounter,
-	});
-}
-
-function restoreSnapshot(editor: SelectableEditor, snapshot: EditorSnapshot): void {
-	Object.assign(editor.state, snapshot.state);
-	editor.pastes = snapshot.pastes;
-	editor.pasteCounter = snapshot.pasteCounter;
-	editor.lastAction = null;
-	editor.preferredVisualCol = null;
-	editor.snappedFromCursorCol = null;
-	if ("removedTrigger" in editor) (editor as { removedTrigger?: unknown }).removedTrigger = undefined;
-	editor.cancelAutocomplete();
-	editor.exitHistoryBrowsing();
-	editor.onChange?.(editor.getText());
-	editor.tui.requestRender();
-}
-
-function sameRange(a: TextRange | undefined, b: TextRange): boolean {
-	return Boolean(
-		a &&
-		a.start.line === b.start.line &&
-		a.start.col === b.start.col &&
-		a.end.line === b.end.line &&
-		a.end.col === b.end.col,
-	);
-}
-
-function replaceRange(editor: SelectableEditor, range: TextRange, notify: boolean): void {
-	const startLine = editor.state.lines[range.start.line] ?? "";
-	const endLine = editor.state.lines[range.end.line] ?? "";
-	editor.state.lines.splice(
-		range.start.line,
-		range.end.line - range.start.line + 1,
-		startLine.slice(0, range.start.col) + endLine.slice(range.end.col),
-	);
-	editor.state.cursorLine = range.start.line;
-	editor.state.cursorCol = range.start.col;
-	editor.preferredVisualCol = null;
-	editor.snappedFromCursorCol = null;
-	editor.lastAction = null;
-
-	const retained = new Set<number>();
-	for (const line of editor.state.lines) {
-		for (const match of line.matchAll(PASTE_MARKER)) retained.add(Number(match[1]));
-	}
-	for (const id of editor.pastes.keys()) if (!retained.has(id)) editor.pastes.delete(id);
-	if (notify) editor.onChange?.(editor.getText());
+export function selectionOnSegment(
+	range: { start: number; end: number },
+	segmentStart: number,
+	segmentEnd: number,
+): { start: number; end: number } | undefined {
+	const start = Math.max(range.start, segmentStart);
+	const end = Math.min(range.end, segmentEnd);
+	return start < end ? { start: start - segmentStart, end: end - segmentStart } : undefined;
 }
 
 function nextGraphemeOffset(text: string, offset: number): number {
@@ -345,462 +85,396 @@ function nextGraphemeOffset(text: string, offset: number): number {
 	return grapheme && grapheme !== "\n" ? offset + grapheme.length : offset;
 }
 
-function ownDescriptor(target: object, name: PropertyKey): PropertyDescriptor | undefined {
-	return Object.getOwnPropertyDescriptor(target, name);
-}
+export class SelectionEditor extends CustomEditor {
+	private readonly editorKeybindings: KeybindingsManager;
+	private selection?: Selection;
+	private renderedTextRows = 0;
+	private renderedSegments: VisualSegment[] = [];
+	private mouseAnchor?: number;
+	private mouseDragged = false;
+	private lastPress?: { x: number; y: number; time: number };
+	private mouseWordSelected = false;
+	// Once a drag starts, the extension owns the selection: Pi's own one is tied to screen cells and cannot follow a scrolling prompt.
+	private dragSelecting = false;
+	private autoScroll?: { direction: 1 | -1; timer: ReturnType<typeof setInterval> };
 
-function restoreProperty(target: object, name: PropertyKey, descriptor: PropertyDescriptor | undefined): void {
-	if (descriptor) Object.defineProperty(target, name, descriptor);
-	else delete (target as Record<PropertyKey, unknown>)[name];
-}
-
-export function installPromptSelection(editor: EditorComponent, deps: SelectionDependencies): PromptSelection {
-	if (!isSelectableEditor(editor, deps)) return { supported: false, clear() {}, dispose() {} };
-
-	let active = true;
-	let suppressSnapshots = 0;
-	const redoStack: EditorSnapshot[] = [];
-	const registration: RenderRegistration = { deps, textRows: 0 };
-	const unregisterRender = registerRenderHook(editor, registration, deps);
-	const handleDescriptor = ownDescriptor(editor, "handleInput");
-	const setTextDescriptor = ownDescriptor(editor, "setText");
-	const insertDescriptor = ownDescriptor(editor, "insertTextAtCursor");
-	const snapshotDescriptor = ownDescriptor(editor, "pushUndoSnapshot");
-	const undoDescriptor = ownDescriptor(editor, "undo");
-	const originalHandleInput = editor.handleInput.bind(editor);
-	const originalSetText = editor.setText.bind(editor);
-	const originalInsert = editor.insertTextAtCursor?.bind(editor);
-	const originalPushSnapshot = editor.pushUndoSnapshot.bind(editor);
-	const originalUndo = editor.undo.bind(editor);
-
-	const clearState = (): void => {
-		registration.anchor = undefined;
-		registration.focus = undefined;
-	};
-	const clear = (): void => {
-		if (!registration.anchor && !registration.focus) return;
-		clearState();
-		editor.tui.requestRender();
-	};
-	const range = (): TextRange | undefined => registration.anchor
-		? normalizeRange(registration.anchor, registration.focus ?? position(editor))
-		: undefined;
-	const pushEditSnapshot = (): void => {
-		redoStack.length = 0;
-		originalPushSnapshot();
-	};
-	const performUndo = (): boolean => {
-		if (editor.undoStack.length === 0) return false;
-		const before = captureSnapshot(editor);
-		const undoLength = editor.undoStack.length;
-		clearState();
-		originalUndo();
-		if (editor.undoStack.length >= undoLength) return false;
-		redoStack.push(before);
-		editor.tui.requestRender();
-		return true;
-	};
-	const performRedo = (): boolean => {
-		const snapshot = redoStack.pop();
-		if (!snapshot) return false;
-		clearState();
-		originalPushSnapshot();
-		restoreSnapshot(editor, snapshot);
-		return true;
-	};
-	const move = (data: string): boolean => {
-		let action: (() => void) | undefined;
-		if (deps.matchesKey(data, "shift+left")) action = () => editor.moveCursor(0, -1);
-		else if (deps.matchesKey(data, "shift+right")) action = () => editor.moveCursor(0, 1);
-		else if (deps.matchesKey(data, "shift+up")) action = () => editor.moveCursor(-1, 0);
-		else if (deps.matchesKey(data, "shift+down")) action = () => editor.moveCursor(1, 0);
-		else if (deps.matchesKey(data, "shift+home")) action = () => editor.moveToLineStart();
-		else if (deps.matchesKey(data, "shift+end")) action = () => editor.moveToLineEnd();
-		if (!action) return false;
-		if (!registration.anchor) {
-			registration.anchor = position(editor);
-			registration.focus = undefined;
-			editor.cancelAutocomplete();
-			clearScreenSelection();
-		}
-		action();
-		editor.tui.requestRender();
-		return true;
-	};
-	const deleteSelection = (notify: boolean): TextRange | undefined => {
-		const selected = range();
-		if (!selected) return undefined;
-		editor.cancelAutocomplete();
-		editor.exitHistoryBrowsing();
-		pushEditSnapshot();
-		replaceRange(editor, selected, notify);
-		clearState();
-		return selected;
-	};
-	const replaceThenHandle = (data: string): void => {
-		if (!deleteSelection(false)) {
-			originalHandleInput(data);
-			return;
-		}
-		suppressSnapshots++;
-		const pendingBefore = suppressSnapshots;
-		originalHandleInput(data);
-		// A split bracketed paste does not snapshot until its closing chunk.
-		// Other no-op insertions (for example yank with an empty kill ring) must
-		// not leak suppression into the next unrelated edit.
-		if (
-			suppressSnapshots === pendingBefore &&
-			!(data.includes("\x1b[200~") && !data.includes("\x1b[201~"))
-		) {
-			suppressSnapshots--;
-		}
-		editor.tui.requestRender();
-	};
-
-	function clearScreenSelection(): void {
-		// Pi paints fullscreen mouse selections itself; drop its screen selection when
-		// this extension owns the selection so the two highlights do not overlap.
-		editor.tui.clearTextSelection?.();
-		editor.tui.requestRender();
+	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) {
+		super(tui, theme, keybindings);
+		this.editorKeybindings = keybindings;
 	}
 
-	editor.pushUndoSnapshot = () => {
-		if (suppressSnapshots > 0) {
-			suppressSnapshots--;
+	handleInput(data: string): void {
+		this.stopDragSelection();
+		if (this.isShowingAutocomplete()) {
+			this.selection = undefined;
+			super.handleInput(data);
 			return;
 		}
-		pushEditSnapshot();
-	};
 
-	let mouseAnchorOffset: number | undefined;
-	let mouseDragged = false;
-	let mouseWordSelected = false;
-	let lastPress: { x: number; y: number; time: number } | undefined;
-	let dragSelecting = false;
-	let autoScroll: { direction: 1 | -1; timer: ReturnType<typeof setInterval> } | undefined;
-	editor.undo = () => {
-		performUndo();
-	};
+		const cursor = this.getCursor();
+		const shiftedArrow = matchesKey(data, "shift+left")
+			? LEFT
+			: matchesKey(data, "shift+right")
+				? RIGHT
+				: matchesKey(data, "shift+up")
+					? UP
+					: matchesKey(data, "shift+down")
+						? DOWN
+						: undefined;
 
-	editor.handleInput = (data: string): void => {
-		if (!active) return originalHandleInput(data);
-		stopDragSelection();
-		if (deps.matchesKey(data, "ctrl+a")) {
-			editor.cancelAutocomplete();
-			registration.anchor = { line: 0, col: 0 };
-			const lastLine = editor.state.lines.length - 1;
-			registration.focus = { line: lastLine, col: editor.state.lines[lastLine]?.length ?? 0 };
-			editor.state.cursorLine = editor.state.lines.length - 1;
-			editor.state.cursorCol = editor.state.lines.at(-1)?.length ?? 0;
-			editor.preferredVisualCol = null;
-			editor.snappedFromCursorCol = null;
-			editor.lastAction = null;
-			editor.tui.requestRender();
+		if (shiftedArrow) {
+			if (shiftedArrow === UP && cursor.line === 0 && cursor.col === 0) return;
+			const previousOffset = cursorToOffset(this.getText(), cursor);
+			super.handleInput(shiftedArrow);
+			this.selection = extendSelection(
+				this.selection,
+				previousOffset,
+				cursorToOffset(this.getText(), this.getCursor()),
+			);
 			return;
 		}
-		if (deps.matchesKey(data, "ctrl+shift+z")) {
-			if (!performRedo()) originalHandleInput(data);
-			return;
-		}
-		if (deps.matchesKey(data, "ctrl+z")) {
-			performUndo();
-			return;
-		}
-		if (move(data)) return;
-		const selected = range();
-		if (!selected) {
-			if (registration.anchor && deps.matchesKey(data, "escape")) {
-				clear();
-				return;
+
+		const range = this.selection
+			? selectionRange(this.selection.anchor, this.selection.focus)
+			: undefined;
+		if (
+			range &&
+			range.start < range.end &&
+			(this.editorKeybindings.matches(data, "tui.editor.deleteCharBackward") ||
+				this.editorKeybindings.matches(data, "tui.editor.deleteCharForward") ||
+				matchesKey(data, "shift+space") ||
+				decodeKittyPrintable(data) !== undefined ||
+				(data.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/.test(data)))
+		) {
+			const replacement = this.editorKeybindings.matches(data, "tui.editor.deleteCharBackward") ||
+				this.editorKeybindings.matches(data, "tui.editor.deleteCharForward")
+				? ""
+				: matchesKey(data, "shift+space") ? " " : decodeKittyPrintable(data) ?? data;
+			const result = removeRange(this.getText(), range.start, range.end);
+			result.text = result.text.slice(0, result.cursor) + replacement + result.text.slice(result.cursor);
+			result.cursor += replacement.length;
+			const pasteState = this as unknown as {
+				pastes: Map<number, string>;
+				pasteCounter: number;
+			};
+			const pastes = new Map(pasteState.pastes);
+			const pasteCounter = pasteState.pasteCounter;
+			this.selection = undefined;
+			this.setText(result.text);
+			// Pi exposes no public way to clear fullscreen selection; remove this when it does.
+			if (this.tui.mode === "fullscreen") {
+				(this.tui as unknown as { clearTextSelection?: () => void }).clearTextSelection?.();
+				this.tui.requestRender();
 			}
-			clearState();
-			originalHandleInput(data);
+			// Pi's setText clears its private paste registry; preserve surviving IDs until Pi adds range edits.
+			const remainingPasteIds = new Set(
+				[...result.text.matchAll(/\[paste #(\d+)(?: \+\d+ lines| \d+ chars)?\]/g)].map(([, id]) => Number(id)),
+			);
+			pasteState.pastes = new Map([...pastes].filter(([id]) => remainingPasteIds.has(id)));
+			pasteState.pasteCounter = pasteCounter;
+			let offset = cursorToOffset(this.getText(), this.getCursor());
+			while (offset > result.cursor) {
+				super.handleInput(LEFT);
+				const nextOffset = cursorToOffset(this.getText(), this.getCursor());
+				if (nextOffset >= offset) break;
+				offset = nextOffset;
+			}
 			return;
 		}
 
-		if (deps.matchesKey(data, "ctrl+x")) {
-			const capturedText = editor.getText();
-			const capturedRange = structuredClone(selected);
-			const displayed = extractRange(editor.state.lines, capturedRange);
-			const expanded = editor.expandPasteMarkers(displayed);
-			void deps.copyText(expanded)
-				.then(() => {
-					if (!active || editor.getText() !== capturedText || !sameRange(range(), capturedRange)) return;
-					deleteSelection(true);
-					editor.tui.requestRender();
-				})
-				.catch(deps.onCopyError);
-			return;
-		}
-		if (deps.matchesAction(data, "tui.input.copy")) {
-			const displayed = extractRange(editor.state.lines, selected);
-			const expanded = editor.expandPasteMarkers(displayed);
-			void deps.copyText(expanded).catch(deps.onCopyError);
-			return;
-		}
-		if (deps.matchesKey(data, "escape")) {
-			clear();
-			return;
-		}
-		if (
-			deps.matchesAction(data, "tui.editor.cursorLeft") ||
-			deps.matchesAction(data, "tui.editor.cursorUp")
-		) {
-			editor.state.cursorLine = selected.start.line;
-			editor.state.cursorCol = selected.start.col;
-			clear();
-			return;
-		}
-		if (
-			deps.matchesAction(data, "tui.editor.cursorRight") ||
-			deps.matchesAction(data, "tui.editor.cursorDown")
-		) {
-			editor.state.cursorLine = selected.end.line;
-			editor.state.cursorCol = selected.end.col;
-			clear();
-			return;
-		}
-		if (DELETION_ACTIONS.some((action) => deps.matchesAction(data, action))) {
-			deleteSelection(true);
-			editor.tui.requestRender();
-			return;
-		}
-		const replacement =
-			REPLACEMENT_ACTIONS.some((action) => deps.matchesAction(data, action)) ||
-			data.includes("\x1b[200~") ||
-			deps.decodePrintable(data) !== undefined;
-		if (replacement) {
-			replaceThenHandle(data);
-			return;
-		}
-
-		// Submit and non-editing app actions keep their normal behavior, but must
-		// not leave a stale logical range if the editor changes underneath us.
-		clear();
-		if (deps.matchesAction(data, "tui.input.submit")) redoStack.length = 0;
-		originalHandleInput(data);
-	};
-
-	function currentCursor(): TextPosition {
-		return editor.getCursor?.() ?? position(editor);
+		this.selection = undefined;
+		super.handleInput(data);
 	}
 
-	function currentLines(): readonly string[] {
-		return editor.getLines?.() ?? editor.state.lines;
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (this.tui.mode !== "fullscreen") return super.handleMouse(event);
+		if (this.isShowingAutocomplete()) {
+			this.selection = undefined;
+			this.mouseAnchor = undefined;
+			this.mouseDragged = false;
+			return super.handleMouse(event);
+		}
+
+		if (event.type === "wheel") return this.scrollWithWheel(event.wheelDelta ?? 0);
+		if (this.dragSelecting) return this.handleDragSelection(event);
+
+		if (event.type === "release" && this.mouseAnchor !== undefined) {
+			if (!this.mouseDragged && !this.mouseWordSelected) this.selection = undefined;
+			this.mouseWordSelected = false;
+			this.mouseAnchor = undefined;
+			this.mouseDragged = false;
+			return undefined;
+		}
+
+		// Before the bounds check: a first drag that lands on the border must already scroll.
+		if (event.type === "drag" && event.button === "left" && this.mouseAnchor !== undefined) {
+			this.lastPress = undefined;
+			this.mouseWordSelected = false;
+			this.clearScreenSelection();
+			this.dragSelecting = true;
+			return this.handleDragSelection(event);
+		}
+
+		if (event.button !== "left" || event.y <= 0 || event.y > this.renderedTextRows) {
+			return super.handleMouse(event);
+		}
+
+		if (event.type === "press") {
+			this.selection = undefined;
+			this.mouseDragged = false;
+			super.handleMouse({ ...event, type: "click" });
+			const now = Date.now();
+			this.mouseWordSelected = this.lastPress !== undefined &&
+				now - this.lastPress.time < 500 && this.lastPress.x === event.x && this.lastPress.y === event.y;
+			this.lastPress = this.mouseWordSelected ? undefined : { x: event.x, y: event.y, time: now };
+			if (this.mouseWordSelected) {
+				const { line, col } = this.getCursor();
+				const word = [...wordSegmenter.segment(this.getLines()[line] ?? "")]
+					.find((part) => part.index <= col && col < part.index + part.segment.length);
+				if (word?.isWordLike) {
+					const start = cursorToOffset(this.getText(), { line, col: word.index });
+					this.selection = { anchor: start, focus: start + word.segment.length };
+				}
+			}
+			this.mouseAnchor = cursorToOffset(this.getText(), this.getCursor());
+			this.tui.setFocus(this);
+			return undefined;
+		}
+
+		return super.handleMouse(event);
 	}
 
-	function visualLineCount(): number {
-		return visualRows(editor, editor.lastWidth).length;
+	// Pi keeps the cursor row visible on every render, so scrolling the prompt means moving the cursor.
+	private scrollWithWheel(delta: number): TuiMouseEventResult | undefined {
+		if (this.visualLineCount() <= this.renderedTextRows) return undefined;
+		// Like arrow navigation: an edit after scrolling must not hit the old, possibly off-screen, selection.
+		this.clearSelection();
+		this.moveCursorByVisualLines(delta);
+		return { handled: true };
 	}
 
-	function moveCursorByVisualLines(delta: number): void {
-		const rows = visualRows(editor, editor.lastWidth);
-		const cursor = currentCursor();
-		const current = Math.max(
-			0,
-			rows.findIndex(
-				(row, index) =>
-					row.logicalLine === cursor.line &&
-					cursor.col >= row.startCol &&
-					(cursor.col < row.startCol + row.length || rows[index + 1]?.logicalLine !== cursor.line),
-			),
-		);
+	private clearSelection(): void {
+		this.selection = undefined;
+		this.clearScreenSelection();
+	}
+
+	private clearScreenSelection(): void {
+		// Pi exposes no public way to clear fullscreen selection; remove this when it does.
+		(this.tui as unknown as { clearTextSelection?: () => void }).clearTextSelection?.();
+		this.tui.requestRender();
+	}
+
+	private visualLines(width?: number) {
+		// Use Pi's private visual layout until it exposes a public wrapped-line API.
+		const editor = this as unknown as {
+			getVisualLayout?(width: number): { rows: { logicalLine: number; startCol: number; length: number }[] };
+			buildVisualLineMap?(width: number): { logicalLine: number; startCol: number; length: number }[];
+			lastWidth: number;
+		};
+		const targetWidth = width ?? editor.lastWidth;
+		return editor.getVisualLayout?.(targetWidth).rows ?? editor.buildVisualLineMap?.(targetWidth) ?? [];
+	}
+
+	private visualLineCount(): number {
+		return this.visualLines().length;
+	}
+
+	private moveCursorByVisualLines(delta: number): void {
+		const visualLines = this.visualLines();
+		const cursor = this.getCursor();
+		const current = Math.max(0, visualLines.findIndex(
+			(visualLine, index) =>
+				visualLine.logicalLine === cursor.line &&
+				cursor.col >= visualLine.startCol &&
+				(cursor.col < visualLine.startCol + visualLine.length ||
+					visualLines[index + 1]?.logicalLine !== cursor.line),
+		));
 		// Clamped: Up on the first row would open Pi's prompt history and replace the text.
-		const target = Math.max(0, Math.min(rows.length - 1, current + Math.round(delta)));
-		const steps = target - current;
-		for (let step = 0; step < Math.abs(steps); step++) {
-			originalHandleInput(steps > 0 ? ARROW_DOWN : ARROW_UP);
+		const steps = Math.max(0, Math.min(visualLines.length - 1, current + Math.round(delta))) - current;
+		for (let step = 0; step < Math.abs(steps); step++) super.handleInput(steps > 0 ? DOWN : UP);
+	}
+
+	// Selects from the press point to the cursor, including the character under it.
+	private extendMouseSelection(): void {
+		if (this.mouseAnchor === undefined) return;
+		const text = this.getText();
+		const focus = cursorToOffset(text, this.getCursor());
+		this.mouseDragged = focus !== this.mouseAnchor;
+		if (this.mouseDragged) {
+			const end = nextGraphemeOffset(text, Math.max(this.mouseAnchor, focus));
+			this.selection = focus > this.mouseAnchor
+				? { anchor: this.mouseAnchor, focus: end }
+				: { anchor: end, focus };
+		} else {
+			this.selection = undefined;
 		}
 	}
 
-	function setMouseSelection(start: number, end: number): void {
-		const text = editor.getText();
-		registration.anchor = offsetToCursor(text, start);
-		registration.focus = offsetToCursor(text, end);
-	}
-
-	function extendMouseSelection(): void {
-		if (mouseAnchorOffset === undefined) return;
-		const text = editor.getText();
-		const focus = cursorToOffset(text, currentCursor());
-		mouseDragged = focus !== mouseAnchorOffset;
-		if (!mouseDragged) {
-			clearState();
-			return;
+	// Captured drag: events keep coming when the pointer leaves the prompt, where they scroll it.
+	private handleDragSelection(event: TuiMouseEvent): TuiMouseEventResult {
+		if (event.type === "release") {
+			this.finishDragSelection();
+			return { handled: true };
 		}
-		const end = nextGraphemeOffset(text, Math.max(mouseAnchorOffset, focus));
-		if (focus > mouseAnchorOffset) setMouseSelection(mouseAnchorOffset, end);
-		else setMouseSelection(focus, end);
+		if (event.type === "drag") {
+			if (event.y < 1 || event.y > this.renderedTextRows) {
+				// A fast drag can leave the prompt in one move: extend to the edge row now, or the
+				// selection stays on the last row that happened to be inside it until autoscroll ticks.
+				if (this.visualLineCount() <= this.renderedTextRows) {
+					this.moveCursorByVisualLines(event.y < 1 ? -this.renderedTextRows : this.renderedTextRows);
+					this.extendMouseSelection();
+				}
+				this.startAutoScroll(event.y < 1 ? -1 : 1);
+			} else {
+				this.stopAutoScroll();
+				super.handleMouse({ ...event, type: "click" });
+				this.extendMouseSelection();
+			}
+		}
+		return { handled: true, capture: true };
 	}
 
-	function stopAutoScroll(): void {
-		if (autoScroll) clearInterval(autoScroll.timer);
-		autoScroll = undefined;
-	}
-
-	function stopDragSelection(): void {
-		stopAutoScroll();
-		dragSelecting = false;
-	}
-
-	function startAutoScroll(direction: 1 | -1): void {
-		if (autoScroll?.direction === direction) return;
-		stopAutoScroll();
+	private startAutoScroll(direction: 1 | -1): void {
+		if (this.autoScroll?.direction === direction) return;
+		this.stopAutoScroll();
 		const timer = setInterval(() => {
-			if (mouseAnchorOffset === undefined) {
-				stopAutoScroll();
-				return;
-			}
-			moveCursorByVisualLines(direction);
-			extendMouseSelection();
-			editor.tui.requestRender();
+			if (this.mouseAnchor === undefined) return this.stopAutoScroll();
+			this.moveCursorByVisualLines(direction);
+			this.extendMouseSelection();
+			this.tui.requestRender();
 		}, AUTOSCROLL_INTERVAL_MS);
-		(timer as { unref?: () => void }).unref?.();
-		autoScroll = { direction, timer };
+		timer.unref();
+		this.autoScroll = { direction, timer };
 	}
 
-	function finishDragSelection(): void {
-		const selected = range();
-		stopDragSelection();
-		mouseAnchorOffset = undefined;
-		mouseDragged = false;
-		mouseWordSelected = false;
-		if (!selected) return;
-		if (editor.tui.getCopyOnSelect?.() === true) {
-			const displayed = extractRange(currentLines(), selected);
-			const expanded = editor.expandPasteMarkers(displayed);
-			void editor.tui.copyTextToClipboard?.(expanded)?.catch(() => undefined);
-		}
+	private stopAutoScroll(): void {
+		if (this.autoScroll) clearInterval(this.autoScroll.timer);
+		this.autoScroll = undefined;
 	}
 
-	function installMouseHandling(): () => void {
-		const originalHandleMouse = editor.handleMouse?.bind(editor);
-		if (!originalHandleMouse) return () => undefined;
-		const mouseDescriptor = ownDescriptor(editor, "handleMouse");
+	private stopDragSelection(): void {
+		this.stopAutoScroll();
+		this.dragSelecting = false;
+	}
 
-		function handleDragSelection(event: TuiMouseEvent): TuiMouseEventResult {
-			if (event.type === "release") {
-				finishDragSelection();
-				return { handled: true };
-			}
-			if (event.type === "drag") {
-				if (event.y < 1 || event.y > registration.textRows) {
-					if (visualLineCount() <= registration.textRows) {
-						moveCursorByVisualLines(event.y < 1 ? -registration.textRows : registration.textRows);
-						extendMouseSelection();
-					}
-					startAutoScroll(event.y < 1 ? -1 : 1);
-				} else {
-					stopAutoScroll();
-					originalHandleMouse({ ...event, type: "click" });
-					extendMouseSelection();
-				}
-			}
-			return { handled: true, capture: true };
+	private finishDragSelection(): void {
+		const range = this.selection && selectionRange(this.selection.anchor, this.selection.focus);
+		this.stopDragSelection();
+		this.mouseAnchor = undefined;
+		this.mouseDragged = false;
+		this.mouseWordSelected = false;
+		if (!range || range.start === range.end) return;
+		// Pi's clipboard path (with its "Copied!" flash) is private; replace when it is public.
+		const pi = this.tui as unknown as {
+			getCopyOnSelect?: () => boolean;
+			copyTextToClipboard?: (text: string) => Promise<unknown>;
+		};
+		if (pi.getCopyOnSelect?.() === true) void pi.copyTextToClipboard?.(this.getText().slice(range.start, range.end));
+	}
+
+	render(width: number): string[] {
+		let rendered = super.render(width);
+		if (this.isShowingAutocomplete()) {
+			this.selection = undefined;
+			this.renderedTextRows = 0;
+			this.renderedSegments = [];
+			return rendered;
 		}
 
-		editor.handleMouse = (event: TuiMouseEvent): TuiMouseEventResult | undefined => {
-			if (editor.tui.mode !== "fullscreen") return originalHandleMouse(event);
-			if (editor.isShowingAutocomplete?.()) {
-				clearState();
-				mouseAnchorOffset = undefined;
-				mouseDragged = false;
-				return originalHandleMouse(event);
-			}
+		const maxPadding = Math.max(0, Math.floor((width - 1) / 2));
+		const paddingX = Math.min(this.getPaddingX(), maxPadding);
+		const contentWidth = Math.max(1, width - paddingX * 2);
+		const layoutWidth = Math.max(1, contentWidth - (paddingX ? 0 : 1));
+		const segments: VisualSegment[] = [];
+		const lines = this.getLines();
+		const lineOffsets: number[] = [];
+		let textOffset = 0;
 
-			if (event.type === "wheel") {
-				if (visualLineCount() <= registration.textRows) return originalHandleMouse(event);
-				clearState();
-				clearScreenSelection();
-				moveCursorByVisualLines(event.wheelDelta ?? 0);
-				return { handled: true };
-			}
-			if (dragSelecting) return handleDragSelection(event);
+		for (let line = 0; line < lines.length; line++) {
+			lineOffsets[line] = textOffset;
+			textOffset += (lines[line] ?? "").length + (line < lines.length - 1 ? 1 : 0);
+		}
 
-			if (event.type === "release" && mouseAnchorOffset !== undefined) {
-				if (!mouseDragged && !mouseWordSelected) clearState();
-				mouseWordSelected = false;
-				mouseAnchorOffset = undefined;
-				mouseDragged = false;
-				return undefined;
-			}
+		const visualLines = this.visualLines(layoutWidth);
+		for (let index = 0; index < visualLines.length; index++) {
+			const visualLine = visualLines[index]!;
+			const start = lineOffsets[visualLine.logicalLine] ?? 0;
+			const line = lines[visualLine.logicalLine] ?? "";
+			const endCol = visualLine.startCol + visualLine.length;
+			segments.push({
+				text: line.slice(visualLine.startCol, endCol),
+				start: start + visualLine.startCol,
+				end: start + endCol,
+				line: visualLine.logicalLine,
+				lineStart: visualLine.startCol,
+				lineEnd: endCol,
+				last: visualLines[index + 1]?.logicalLine !== visualLine.logicalLine,
+			});
+		}
 
-			if (event.type === "drag" && event.button === "left" && mouseAnchorOffset !== undefined) {
-				lastPress = undefined;
-				mouseWordSelected = false;
-				clearScreenSelection();
-				dragSelecting = true;
-				return handleDragSelection(event);
-			}
+		const cursor = this.getCursor();
+		const cursorSegment = segments.findIndex(
+			(segment) =>
+				segment.line === cursor.line &&
+				cursor.col >= segment.lineStart &&
+				(cursor.col < segment.lineEnd || (segment.last && cursor.col === segment.lineEnd)),
+		);
+		const cursorMarker = this.focused ? CURSOR_MARKER : "\x1b[7m";
+		const cursorRenderIndex = rendered.findIndex(
+			(line, index) => index > 0 && index < rendered.length - 1 && line.includes(cursorMarker),
+		);
+		const renderedCursorRow = cursorRenderIndex - 1;
+		const viewportStart =
+			cursorSegment >= 0 && renderedCursorRow >= 0 ? cursorSegment - renderedCursorRow : 0;
+		this.renderedTextRows = Math.max(0, rendered.length - 2);
+		this.renderedSegments = segments.slice(
+			Math.max(0, viewportStart),
+			Math.max(0, viewportStart) + this.renderedTextRows,
+		);
 
-			if (event.button !== "left" || event.y <= 0 || event.y > registration.textRows) {
-				return originalHandleMouse(event);
-			}
+		// Pi paints fullscreen mouse selections itself. Its selection slicer can carry the
+		// editor's inverse-video cursor into the padding, so hide that cursor while selecting.
+		// Pi can also report a selection it never paints, so it must not suppress ours.
+		if ((this.tui as TUI & { hasActiveSelection?: () => boolean }).hasActiveSelection?.()) {
+			rendered = rendered.map((line) => line.replace(
+				`${CURSOR_MARKER}\x1b[7m`, CURSOR_MARKER,
+			));
+		}
+		if (!this.selection) return rendered;
+		const range = selectionRange(this.selection.anchor, this.selection.focus);
+		if (range.start === range.end) return rendered;
 
-			if (event.type === "press") {
-				clearState();
-				mouseDragged = false;
-				originalHandleMouse({ ...event, type: "click" });
-				const now = Date.now();
-				const isDoubleClick = lastPress !== undefined &&
-					now - lastPress.time < 500 && lastPress.x === event.x && lastPress.y === event.y;
-				lastPress = isDoubleClick ? undefined : { x: event.x, y: event.y, time: now };
-				mouseWordSelected = isDoubleClick;
-				if (isDoubleClick) {
-					const cursor = currentCursor();
-					const lineText = currentLines()[cursor.line] ?? "";
-					const word = [...wordSegmenter.segment(lineText)]
-						.find((part) => part.index <= cursor.col && cursor.col < part.index + part.segment.length);
-					if (word?.isWordLike) {
-						const text = editor.getText();
-						const start = cursorToOffset(text, { line: cursor.line, col: word.index });
-						setMouseSelection(start, start + word.segment.length);
-					}
-				}
-				mouseAnchorOffset = cursorToOffset(editor.getText(), currentCursor());
-				editor.tui.setFocus?.(editor);
-				editor.tui.requestRender();
-				return undefined;
-			}
+		// Pi turns its fake cursor markers into [7m/[27m after render; inside our reverse
+		// span that [27m would close the highlight early, so drop them while selecting.
+		rendered = rendered.map((line) =>
+			line.replaceAll(FAKE_CURSOR_START, "").replaceAll(FAKE_CURSOR_END, ""));
 
-			return originalHandleMouse(event);
-		};
+		for (let row = 0; row < this.renderedSegments.length; row++) {
+			const segment = this.renderedSegments[row]!;
+			const localRange = selectionOnSegment(range, segment.start, segment.end);
+			if (!localRange) continue;
 
-		return () => restoreProperty(editor, "handleMouse", mouseDescriptor);
+			const startColumn = visibleWidth(segment.text.slice(0, localRange.start));
+			const endColumn = visibleWidth(segment.text.slice(0, localRange.end));
+			const start = paddingX + startColumn;
+			const end = paddingX + endColumn;
+			const line = rendered[row + 1]!;
+			const selected = sliceByColumn(line, start, end - start, true);
+			if (!selected) continue;
+
+			const before = sliceByColumn(line, 0, start, true);
+			let after = sliceByColumn(line, end, Math.max(0, width - end), true);
+			// sliceByColumn repeats the codes before `end`, cursor marker included. Pi strips only the
+			// first marker, and the copy it leaves makes some terminals hide the rest of the line.
+			if (selected.includes(CURSOR_MARKER)) after = after.replace(CURSOR_MARKER, "");
+			rendered[row + 1] =
+				before +
+				"\x1b[7m" +
+				selected.replaceAll("\x1b[0m", "\x1b[7m") +
+				"\x1b[0m" +
+				after;
+		}
+
+		return rendered;
 	}
-
-	const uninstallMouse = installMouseHandling();
-
-	editor.setText = (text: string): void => {
-		clearState();
-		redoStack.length = 0;
-		originalSetText(text);
-	};
-	if (originalInsert) {
-		editor.insertTextAtCursor = (text: string): void => {
-			if (text && range()) {
-				deleteSelection(false);
-				suppressSnapshots++;
-			}
-			originalInsert(text);
-			editor.tui.requestRender();
-		};
-	}
-
-	return {
-		supported: true,
-		clear,
-		dispose() {
-			if (!active) return;
-			active = false;
-			stopDragSelection();
-			uninstallMouse();
-			unregisterRender();
-			restoreProperty(editor, "handleInput", handleDescriptor);
-			restoreProperty(editor, "setText", setTextDescriptor);
-			restoreProperty(editor, "insertTextAtCursor", insertDescriptor);
-			restoreProperty(editor, "pushUndoSnapshot", snapshotDescriptor);
-			restoreProperty(editor, "undo", undoDescriptor);
-		},
-	};
 }
