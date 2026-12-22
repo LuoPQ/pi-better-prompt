@@ -423,6 +423,50 @@ test("render hook highlights registered editors and is reference-counted on disp
 	assert.equal(second.render(10)[1], "second");
 });
 
+test("Shift+Left/Right/Up/Down extend the selection in every direction", async () => {
+	const copied: string[] = [];
+	const horizontal = new FakeEditor();
+	horizontal.setText("alpha");
+	installPromptSelection(horizontal, dependencies(copied));
+	horizontal.handleInput("shift+left");
+	horizontal.handleInput("shift+left");
+	horizontal.handleInput("copy");
+	await Promise.resolve();
+	assert.deepEqual(copied, ["ha"]);
+	horizontal.handleInput("shift+right");
+	horizontal.handleInput("copy");
+	await Promise.resolve();
+	assert.deepEqual(copied, ["ha", "a"]);
+
+	const rightward = new FakeEditor();
+	rightward.setText("alpha");
+	rightward.state.cursorCol = 0;
+	installPromptSelection(rightward, dependencies(copied));
+	rightward.handleInput("shift+right");
+	rightward.handleInput("shift+right");
+	rightward.handleInput("copy");
+	await Promise.resolve();
+	assert.deepEqual(copied.at(-1), "al");
+
+	const upward = new FakeEditor();
+	upward.setText("alpha\nbeta");
+	installPromptSelection(upward, dependencies(copied));
+	upward.handleInput("shift+up");
+	upward.handleInput("copy");
+	await Promise.resolve();
+	assert.deepEqual(copied.at(-1), "a\nbeta");
+
+	const downward = new FakeEditor();
+	downward.setText("alpha\nbeta");
+	downward.state.cursorLine = 0;
+	downward.state.cursorCol = 2;
+	installPromptSelection(downward, dependencies(copied));
+	downward.handleInput("shift+down");
+	downward.handleInput("copy");
+	await Promise.resolve();
+	assert.deepEqual(copied.at(-1), "pha\nbe");
+});
+
 test("unsupported editors degrade without patching input", () => {
 	let handled = 0;
 	const editor: EditorComponent = {
