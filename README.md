@@ -68,25 +68,36 @@ The status contains no filenames, queries, commands, or tool counts. Pi hides th
 
 ## Install
 
+This is a self-maintained fork at [LuoPQ/pi-better-prompt](https://github.com/LuoPQ/pi-better-prompt). Install the git package directly:
+
 ```bash
-pi install npm:@janvitos/pi-better-prompt
+pi install git:github.com/LuoPQ/pi-better-prompt
 ```
 
-For local development:
+Update to the latest pushed commit:
+
+```bash
+pi update git:github.com/LuoPQ/pi-better-prompt
+```
+
+Remove it:
+
+```bash
+pi remove git:github.com/LuoPQ/pi-better-prompt
+```
+
+For local development, load a checkout directly:
 
 ```bash
 pi -e /path/to/pi-better-prompt/index.ts
 ```
 
-Restart Pi after installation, or run `/reload` in an existing session.
+Restart Pi after installing, updating, or removing, or run `/reload` in an existing session.
 
-### Migrating from pi-prompt-history
-
-Remove the old package before installing the renamed one:
+If an earlier npm copy is still registered, remove it first so it does not conflict with the git package:
 
 ```bash
-pi remove npm:@janvitos/pi-prompt-history
-pi install npm:@janvitos/pi-better-prompt
+pi remove npm:@janvitos/pi-better-prompt
 ```
 
 The existing `prompt-history.jsonl` storage path is intentionally unchanged, so saved prompt history carries over automatically.
@@ -145,7 +156,10 @@ The package installs editor behavior only in TUI mode. RPC-, JSON-, print-, and 
 
 ## Development
 
+Install the peer dependencies once so the tests can import Pi's runtime modules, then run the suite:
+
 ```bash
+npm install --ignore-scripts --no-package-lock
 npm test
 npm pack --dry-run
 ```
