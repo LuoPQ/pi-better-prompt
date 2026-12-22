@@ -21,7 +21,7 @@ Pi normally reconstructs Up/Down history from the active session. This extension
 
 Pi's prompt editor has visible text selection:
 
-- **Shift+Left/Right/Up/Down** extends or shrinks the selection in either direction, including wrapped lines. It stays active until another editor action changes or clears it.
+- **Shift+Left/Right/Up/Down** extends or shrinks the selection in either direction, including wrapped lines; **Shift+Home/End** extends to the logical line start or end. The selection stays active until another editor action changes or clears it.
 - **Backspace/Delete** removes the selected range; Pi's undo behavior is preserved.
 - Typing or pasting replaces the selection. Large collapsed-paste markers remain atomic and deleting one paste preserves the others.
 - **Ctrl+A** selects the entire prompt.

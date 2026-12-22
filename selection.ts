@@ -25,6 +25,8 @@ const LEFT = "\x1b[D";
 const RIGHT = "\x1b[C";
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
+const HOME = "\x1b[H";
+const END = "\x1b[F";
 const AUTOSCROLL_INTERVAL_MS = 50;
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
@@ -163,7 +165,11 @@ export class SelectionEditor extends CustomEditor {
 					? UP
 					: matchesKey(data, "shift+down")
 						? DOWN
-						: undefined;
+						: matchesKey(data, "shift+home")
+							? HOME
+							: matchesKey(data, "shift+end")
+								? END
+								: undefined;
 
 		if (shiftedArrow) {
 			if (shiftedArrow === UP && cursor.line === 0 && cursor.col === 0) return;

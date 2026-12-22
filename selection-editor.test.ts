@@ -558,3 +558,24 @@ test("Ctrl+A moves the cursor to the end of a multiline prompt", () => {
   editor.handleInput("\x01");
   assert.deepEqual(editor.getCursor(), { line: 1, col: 3 });
 });
+
+test("Shift+Home and Shift+End extend to the logical line edges", () => {
+  const { editor } = createEditor();
+  editor.setText("alpha\nbeta");
+  editor.state.cursorLine = 0;
+  editor.state.cursorCol = 3;
+  editor.render(20);
+  editor.handleInput("\x1b[1;2H");
+  assert.match(editor.render(20)[1]!, /\x1b\[7malp\x1b\[0m/);
+  editor.handleInput("Z");
+  assert.equal(editor.getText(), "Zha\nbeta");
+
+  editor.setText("alpha\nbeta");
+  editor.state.cursorLine = 1;
+  editor.state.cursorCol = 1;
+  editor.render(20);
+  editor.handleInput("\x1b[1;2F");
+  assert.match(editor.render(20)[2]!, /\x1b\[7meta\x1b\[0m/);
+  editor.handleInput("Z");
+  assert.equal(editor.getText(), "alpha\nbZ");
+});
