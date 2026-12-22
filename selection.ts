@@ -22,6 +22,10 @@ interface LayoutLine {
 	length: number;
 }
 
+interface VisualLayout {
+	rows: LayoutLine[];
+}
+
 interface EditorSnapshot {
 	state: EditorState;
 	pastes: Map<number, string>;
@@ -45,7 +49,10 @@ interface SelectableEditor extends EditorComponent {
 	moveCursor(deltaLine: number, deltaCol: number): void;
 	moveToLineStart(): void;
 	moveToLineEnd(): void;
-	buildVisualLineMap(width: number): LayoutLine[];
+	/** Pi 0.84–1.9 */
+	buildVisualLineMap?(width: number): LayoutLine[];
+	/** Pi 1.10+ */
+	getVisualLayout?(width: number): VisualLayout;
 	pushUndoSnapshot(): void;
 	undo(): void;
 	cancelAutocomplete(): void;
@@ -132,7 +139,7 @@ function isSelectableEditor(editor: EditorComponent, deps: SelectionDependencies
 		typeof value.moveCursor === "function" &&
 		typeof value.moveToLineStart === "function" &&
 		typeof value.moveToLineEnd === "function" &&
-		typeof value.buildVisualLineMap === "function" &&
+		(typeof value.buildVisualLineMap === "function" || typeof value.getVisualLayout === "function") &&
 		typeof value.pushUndoSnapshot === "function" &&
 		typeof value.undo === "function" &&
 		value.undoStack &&
@@ -145,6 +152,15 @@ function isSelectableEditor(editor: EditorComponent, deps: SelectionDependencies
 		value.tui &&
 		typeof value.tui.requestRender === "function",
 	);
+}
+
+function visualRows(editor: SelectableEditor, width: number): LayoutLine[] {
+	if (typeof editor.getVisualLayout === "function") {
+		const layout = editor.getVisualLayout(width);
+		if (layout && Array.isArray(layout.rows)) return layout.rows;
+	}
+	if (typeof editor.buildVisualLineMap === "function") return editor.buildVisualLineMap(width);
+	return [];
 }
 
 function reverseVideo(text: string): string {
@@ -162,7 +178,7 @@ function highlightSelection(
 	const range = normalizeRange(anchor, position(editor));
 	if (!range || lines.length < 3) return lines;
 
-	const visualLines = editor.buildVisualLineMap(editor.lastWidth);
+	const visualLines = visualRows(editor, editor.lastWidth);
 	const offset = Math.max(0, editor.scrollOffset);
 	const bodyCount = Math.min(visualLines.length - offset, lines.length - 2);
 	const result = [...lines];
@@ -243,6 +259,7 @@ function restoreSnapshot(editor: SelectableEditor, snapshot: EditorSnapshot): vo
 	editor.lastAction = null;
 	editor.preferredVisualCol = null;
 	editor.snappedFromCursorCol = null;
+	if ("removedTrigger" in editor) (editor as { removedTrigger?: unknown }).removedTrigger = undefined;
 	editor.cancelAutocomplete();
 	editor.exitHistoryBrowsing();
 	editor.onChange?.(editor.getText());

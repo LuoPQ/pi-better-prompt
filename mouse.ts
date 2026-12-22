@@ -32,6 +32,10 @@ interface VisualLine {
 	length: number;
 }
 
+interface VisualLayout {
+	rows: VisualLine[];
+}
+
 interface GraphemeSegment {
 	segment: string;
 	index: number;
@@ -39,7 +43,10 @@ interface GraphemeSegment {
 
 interface EditorInternals {
 	state: { lines: string[]; cursorLine: number; cursorCol: number };
-	buildVisualLineMap(width: number): VisualLine[];
+	/** Pi 0.84–1.9 */
+	buildVisualLineMap?(width: number): VisualLine[];
+	/** Pi 1.10+ */
+	getVisualLayout?(width: number): VisualLayout;
 	segment?(text: string, mode: "grapheme"): Iterable<GraphemeSegment>;
 	lastWidth?: number;
 	scrollOffset?: number;
@@ -131,11 +138,20 @@ function asEditorInternals(value: unknown): EditorInternals | undefined {
 		!Array.isArray(editor.state.lines) ||
 		typeof editor.state.cursorLine !== "number" ||
 		typeof editor.state.cursorCol !== "number" ||
-		typeof editor.buildVisualLineMap !== "function"
+		(typeof editor.buildVisualLineMap !== "function" && typeof editor.getVisualLayout !== "function")
 	) {
 		return undefined;
 	}
 	return editor as EditorInternals;
+}
+
+function visualRows(editor: EditorInternals, width: number): VisualLine[] {
+	if (typeof editor.getVisualLayout === "function") {
+		const layout = editor.getVisualLayout(width);
+		if (layout && Array.isArray(layout.rows)) return layout.rows;
+	}
+	if (typeof editor.buildVisualLineMap === "function") return editor.buildVisualLineMap(width);
+	return [];
 }
 
 function resolveEditorInternals(root: unknown): EditorInternals | undefined {
@@ -213,7 +229,7 @@ function moveCaret(
 	if (!editor || typeof rows !== "number") return false;
 
 	const width = Math.max(1, editor.lastWidth ?? box.rect.width);
-	const visualLines = editor.buildVisualLineMap(width);
+	const visualLines = visualRows(editor, width);
 	const scrollOffset = Math.max(0, editor.scrollOffset ?? 0);
 	const cursorVisualRow = visualLines.findIndex(
 		(line) =>

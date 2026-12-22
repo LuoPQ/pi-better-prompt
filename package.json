@@ -1,6 +1,6 @@
 {
   "name": "@janvitos/pi-better-prompt",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Global prompt history, familiar keyboard editing, and simple activity statuses for Pi.",
   "type": "module",
   "license": "MIT",
