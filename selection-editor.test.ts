@@ -489,38 +489,38 @@ test("falls back to buildVisualLineMap on older Pi hosts", () => {
   assert.equal(receivedWidth, 18);
 });
 
-test("Ctrl+A selects all, Ctrl+C copies, and typing replaces the whole prompt", async () => {
+test("Cmd+A selects all, Cmd+C copies, and typing replaces the whole prompt", async () => {
   const copied: string[] = [];
   const { editor } = createEditor("fullscreen", undefined, {
     copyText: async (text) => { copied.push(text); },
   });
   editor.setText("hello");
   editor.render(20);
-  editor.handleInput("\x01");
+  editor.handleInput("\x1b[97;9u");
   assert.match(editor.render(20)[1]!, /\x1b\[7mhello\x1b\[0m/);
-  editor.handleInput("\x03");
+  editor.handleInput("\x1b[99;9u");
   await Promise.resolve();
   assert.deepEqual(copied, ["hello"]);
   editor.handleInput("Z");
   assert.equal(editor.getText(), "Z");
 });
 
-test("Ctrl+Z undoes and Ctrl+Shift+Z redoes selection replacements", () => {
+test("Cmd+Z undoes and Cmd+Shift+Z redoes selection replacements", () => {
   const { editor } = createEditor();
   editor.setText("hello");
   editor.render(20);
-  editor.handleInput("\x01");
+  editor.handleInput("\x1b[97;9u");
   editor.handleInput("Z");
   assert.equal(editor.getText(), "Z");
-  editor.handleInput("\x1a");
+  editor.handleInput("\x1b[122;9u");
   assert.equal(editor.getText(), "hello");
-  editor.handleInput("\x1b[122;6u");
+  editor.handleInput("\x1b[122;10u");
   assert.equal(editor.getText(), "Z");
-  editor.handleInput("\x1a");
+  editor.handleInput("\x1b[122;9u");
   assert.equal(editor.getText(), "hello");
 });
 
-test("Ctrl+X copies and removes the selection as one undoable edit", async () => {
+test("Cmd+X copies and removes the selection as one undoable edit", async () => {
   const copied: string[] = [];
   const { editor } = createEditor("fullscreen", undefined, {
     copyText: async (text) => { copied.push(text); },
@@ -529,33 +529,33 @@ test("Ctrl+X copies and removes the selection as one undoable edit", async () =>
   editor.render(20);
   editor.handleInput("\x1b[1;2D");
   editor.handleInput("\x1b[1;2D");
-  editor.handleInput("\x18");
+  editor.handleInput("\x1b[120;9u");
   await Promise.resolve();
   assert.deepEqual(copied, ["lo"]);
   assert.equal(editor.getText(), "hel");
-  editor.handleInput("\x1a");
+  editor.handleInput("\x1b[122;9u");
   assert.equal(editor.getText(), "hello");
 });
 
-test("Ctrl+X without a selection leaves Pi's action alone", () => {
+test("Cmd+X without a selection leaves Pi's action alone", () => {
   const copied: string[] = [];
   const { editor } = createEditor("fullscreen", undefined, {
     copyText: async (text) => { copied.push(text); },
   });
   editor.setText("hello");
   editor.render(20);
-  editor.handleInput("\x18");
+  editor.handleInput("\x1b[120;9u");
   assert.equal(editor.getText(), "hello");
   assert.deepEqual(copied, []);
 });
 
-test("Ctrl+A moves the cursor to the end of a multiline prompt", () => {
+test("Cmd+A moves the cursor to the end of a multiline prompt", () => {
   const { editor } = createEditor();
   editor.setText("one\ntwo");
   editor.state.cursorLine = 0;
   editor.state.cursorCol = 0;
   editor.render(20);
-  editor.handleInput("\x01");
+  editor.handleInput("\x1b[97;9u");
   assert.deepEqual(editor.getCursor(), { line: 1, col: 3 });
 });
 

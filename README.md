@@ -24,10 +24,11 @@ Pi's prompt editor has visible text selection:
 - **Shift+Left/Right/Up/Down** extends or shrinks the selection in either direction, including wrapped lines; **Shift+Home/End** extends to the logical line start or end. The selection stays active until another editor action changes or clears it.
 - **Backspace/Delete** removes the selected range; Pi's undo behavior is preserved.
 - Typing or pasting replaces the selection. Large collapsed-paste markers remain atomic and deleting one paste preserves the others.
-- **Ctrl+A** selects the entire prompt.
-- **Ctrl+C** copies the selected prompt text (expanded paste markers included).
-- **Ctrl+X** cuts the selected prompt text; without a selection it retains Pi's normal assistant-message copy action.
-- **Ctrl+Z** undoes a prompt edit and does nothing when no undo is available; **Ctrl+Shift+Z** redoes an undone edit. While the extension is active, `Ctrl+Z` never triggers Pi's suspend action.
+- **Cmd+A** selects the entire prompt.
+- **Cmd+C** copies the selected prompt text (expanded paste markers included).
+- **Cmd+X** cuts the selected prompt text; without a selection it retains Pi's normal assistant-message copy action.
+- **Cmd+Z** undoes a prompt edit and does nothing when no undo is available; **Cmd+Shift+Z** redoes an undone edit.
+- On macOS these use the Command (`super`) modifier, which the terminal must forward to Pi (for example via Kitty keyboard protocol or an iTerm2 key mapping such as `\x1b[97;9u` for Cmd+A).
 - Replacement and cut are each a single undo unit; a new edit after undo clears redo history.
 
 Selection works in both Pi's regular and fullscreen TUI modes. Terminal support for modified navigation sequences varies; modern terminals with the Kitty keyboard protocol work best, and Pi also recognizes common legacy Shift+Arrow sequences.
