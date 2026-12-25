@@ -172,9 +172,17 @@ export class SelectionEditor extends CustomEditor {
 								: undefined;
 
 		if (shiftedArrow) {
-			if (shiftedArrow === UP && cursor.line === 0 && cursor.col === 0) return;
 			const previousOffset = cursorToOffset(this.getText(), cursor);
-			super.handleInput(shiftedArrow);
+			// Plain Up/Down browse history at visual boundaries; selection must never replace the prompt.
+			const editor = this as unknown as {
+				isOnFirstVisualLine(): boolean;
+				isOnLastVisualLine(): boolean;
+				moveToLineStart(): void;
+				moveToLineEnd(): void;
+			};
+			if (shiftedArrow === UP && editor.isOnFirstVisualLine()) editor.moveToLineStart();
+			else if (shiftedArrow === DOWN && editor.isOnLastVisualLine()) editor.moveToLineEnd();
+			else super.handleInput(shiftedArrow);
 			this.selection = extendSelection(
 				this.selection,
 				previousOffset,

@@ -119,6 +119,62 @@ test("typing replaces a keyboard selection but navigation does not", () => {
   assert.equal(editor.getText(), "hellZ");
 });
 
+test("shift arrows select recalled multiline history without browsing at visual edges", () => {
+  const { editor } = createEditor();
+  const text = "first line\nsecond line\nthird line";
+  editor.addToHistory(text);
+  editor.render(20);
+  editor.handleInput("\x1b[A");
+  assert.equal(editor.getText(), text);
+  assert.deepEqual(editor.getCursor(), { line: 0, col: 0 });
+
+  for (let i = 0; i < 5; i++) editor.handleInput("\x1b[1;2B");
+  assert.equal(editor.getText(), text);
+  assert.deepEqual(editor.getCursor(), { line: 2, col: "third line".length });
+  editor.handleInput("Z");
+  assert.equal(editor.getText(), "Z");
+});
+
+test("plain down still restores the draft after selection reaches the last row", () => {
+  const { editor } = createEditor();
+  editor.addToHistory("first\nlast");
+  editor.setText("draft");
+  editor.render(20);
+  editor.handleInput("\x1b[H");
+  editor.handleInput("\x1b[A");
+  assert.equal(editor.getText(), "first\nlast");
+  for (let i = 0; i < 3; i++) editor.handleInput("\x1b[1;2B");
+  assert.equal(editor.getText(), "first\nlast");
+  editor.handleInput("\x1b[B");
+  assert.equal(editor.getText(), "draft");
+});
+
+test("shift up on the first visual row of recalled history selects to the start", () => {
+  const { editor } = createEditor();
+  editor.addToHistory("older prompt");
+  editor.addToHistory("first line\nsecond line");
+  editor.render(20);
+  editor.handleInput("\x1b[A");
+  for (let i = 0; i < 3; i++) editor.handleInput("\x1b[C");
+  editor.handleInput("\x1b[1;2A");
+  editor.handleInput("\x1b[1;2A");
+  assert.equal(editor.getText(), "first line\nsecond line");
+  editor.handleInput("Z");
+  assert.equal(editor.getText(), "Zst line\nsecond line");
+});
+
+test("shift down stops at the end of wrapped recalled history", () => {
+  const { editor } = createEditor();
+  const text = "word ".repeat(15).trim();
+  editor.addToHistory(text);
+  editor.render(20);
+  editor.handleInput("\x1b[A");
+  for (let i = 0; i < 12; i++) editor.handleInput("\x1b[1;2B");
+  assert.equal(editor.getText(), text);
+  editor.handleInput("Z");
+  assert.equal(editor.getText(), "Z");
+});
+
 test("keyboard selection is painted even when Pi reports a screen selection", () => {
   const tui = {
     mode: "fullscreen", terminal: { rows: 24 }, requestRender() {}, setFocus() {}, hasActiveSelection: () => true,
